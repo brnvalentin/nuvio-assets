@@ -308,6 +308,8 @@ test("bande_annonce_vf_du_fichier", async () => {
   };
   const m = (await (await get("/meta/movie/tmdb:7401.json")).json()).meta;
   assert.deepEqual(m.trailers.map((t) => t.ytId), ["abcdefghijk", "vo_trailer1"]);
+  // Nuvio mobile ne suit pas l'ordre : il prend la « Trailer » officielle, sinon le dernier nom de l'alphabet.
+  assert.deepEqual(m.trailers.map((t) => [t.type, !!t.official]), [["Trailer", true], ["Trailer", false]]);
   const { metas } = await (await get(`/${seg({ x: [{ n: "Films", t: 0 }] })}/catalog/movie/perso-0.json`)).json();
   assert.equal(metas[0].trailers[0].ytId, "abcdefghijk");
   assert.ok(!calls.some((u) => /allocine\.fr|youtube\.com\/results|query\.wikidata\.org/.test(u)));
@@ -1906,9 +1908,9 @@ test("vfq_en_vue_levee_par_la_vff_prouvee_chez_lumio", async () => {
   assert.equal(durees.at(-1), 43200, "VF là : gardée 12 h");
   assert.ok(prouvee.lumio >= 1, "Lumio lu malgré la VFQ en vue");
   assert.doesNotMatch(prouvee.description, /VFQ/);
-  // En avance sur sa date française (salle en France + 4 mois) : la fiche le dit, avec le jour où on l'a vue (vffVu, même
-  // au premier avis), pour que l'Agenda d'AppTV la montre.
-  assert.match(prouvee.description, /^📅 Dispo en VFF depuis le \d{1,2} [a-zéû]+\.? · en avance\./);
+  // En avance sur sa date française (salle en France + 4 mois), déjà là au premier avis : on ne sait pas depuis quand,
+  // aucune date (le premier jour où l'on a regardé n'est pas celui de l'arrivée).
+  assert.match(prouvee.description, /^📅 Déjà dispo en VFF · en avance\./);
   const multi = await lancer("Resident.Evil.2026.MULTi.2160p.WEB.H265-SUPERFLU.mkv");
   assert.match(multi.description, /VFQ possible/);
   // Une fiche qui attend sa VF : gardée une heure seulement (sa VF peut arriver dans la journée).
