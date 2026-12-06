@@ -256,6 +256,54 @@ test("v2_duree_film_et_series", () => {
   assert.equal(contenu(serie, plein, "poster", reglages("D13ps")).line.duree, "3 saisons");
 });
 
+// One Piece (la série) : TMDB liste une saison 3 sans date, seulement annoncée ; « 3 saisons » alors que deux sont là.
+test("saisons_annoncees_pas_comptees", () => {
+  const saisons = (...dates) => dates.map((air_date, i) => ({ season_number: i + 1, air_date, episode_count: 8 }));
+  const serie = { ...v2, type: "series", runtime: null, seasonsCount: 3, releases: [], releaseDate: "", firstAir: "2023-08-31",
+    lastSeason: 2, seasons: [{ season_number: 0, air_date: "2023-01-01", episode_count: 4 }, ...saisons("2023-08-31", "2026-03-10", "")] };
+  const duree = (x) => posterContent({ ...serie, ...x }, plein, "poster", reglages("D1"), "2026-12-06").line.duree;
+  assert.equal(duree({}), "2 saisons");
+  // Datée mais à venir : pas encore ; le jour venu : comptée.
+  assert.equal(duree({ seasons: saisons("2023-08-31", "2026-03-10", "2027-03-01") }), "2 saisons");
+  assert.equal(duree({ seasons: saisons("2023-08-31", "2026-03-10", "2026-12-06") }), "3 saisons");
+  // Une vieille saison sans date chez TMDB, avant le dernier épisode diffusé : sortie quand même.
+  assert.equal(duree({ seasons: saisons("", "2026-03-10", "") }), "2 saisons");
+  // Rien encore de diffusé : pas de nombre.
+  assert.equal(duree({ seasons: saisons(""), lastSeason: null, seasonsCount: 1 }), undefined);
+});
+
+// La saison à venir d'une série déjà là : sa date quand on la connaît, son année sinon, ou « annoncée ».
+test("saison_a_venir_sur_l_affiche", () => {
+  const s = (season_number, air_date = "") => ({ season_number, air_date, episode_count: 8 });
+  const serie = { ...v2, type: "series", runtime: null, releases: [], releaseDate: "", firstAir: "2023-08-31", status: "Returning Series",
+    lastSeason: 2, lastEpisodeNumber: 8, lastEpisode: "2026-03-10", nextEpisode: null, nextSeason: null, nextEpisodeNumber: null,
+    seasons: [s(1, "2023-08-31"), s(2, "2026-03-10"), s(3)] };
+  const c = (x, reg = "D1") => posterContent({ ...serie, ...x }, plein, "poster", reglages(reg), "2026-12-06");
+  const statut = (x, reg) => c(x, reg).statut;
+  assert.equal(statut({}), "SAISON 3 ANNONCÉE");
+  assert.equal(statut({ anneeSaison: { saison: 3, annee: "2027" } }), "SAISON 3 EN 2027");
+  // l'année d'une autre saison, ou déjà passée : pas dite
+  assert.equal(statut({ anneeSaison: { saison: 2, annee: "2027" } }), "SAISON 3 ANNONCÉE");
+  assert.equal(statut({ anneeSaison: { saison: 3, annee: "2025" } }), "SAISON 3 ANNONCÉE");
+  // une date lointaine ; à moins de 60 jours, « BIENTÔT »
+  const datee = (d) => ({ seasons: [s(1, "2023-08-31"), s(2, "2026-03-10"), s(3, d)] });
+  // en portrait, une date avec son année passerait sous le badge de qualité : sur deux lignes
+  const loin = c(datee("2027-03-12"));
+  assert.deepEqual([loin.statut, loin.statut2], ["SAISON 3", "LE 12 MARS 2027"]);
+  assert.equal(posterContent({ ...serie, ...datee("2027-03-12") }, plein, "landscape", reglages("D1"), "2026-12-06").statut, "SAISON 3 LE 12 MARS 2027");
+  assert.equal(statut(datee("2027-01-10")), "SAISON 3 BIENTÔT");
+  assert.equal(c({ nextEpisode: "2027-06-04", nextSeason: 3, nextEpisodeNumber: 1 }).statut2, "LE 4 JUIN 2027");
+  // série finie ou arrêtée, rien diffusé depuis des années, saison au numéro aberrant : rien
+  assert.equal(statut({ status: "Ended" }), null);
+  assert.equal(statut({ status: "Canceled" }), null);
+  assert.equal(statut({ lastEpisode: "2019-05-01" }), null);
+  assert.equal(statut({ seasons: [s(1, "2023-08-31"), s(2, "2026-03-10"), s(99)] }), null);
+  // rien d'annoncé, réglage Statut éteint : rien ; « NOUVEL ÉPISODE » passe avant
+  assert.equal(statut({ seasons: [s(1, "2023-08-31"), s(2, "2026-03-10")] }), null);
+  assert.equal(statut({}, "S0"), null);
+  assert.equal(statut({ lastEpisode: "2026-12-03" }, "D13c1"), "NOUVEL ÉPISODE");
+});
+
 test("v2_notes_multiples_et_couleur", () => {
   const notes = { rt: 94, mc: 81, lb: 4.1 };
   const c = posterContent(v2, { ...plein, notes }, "poster", reglages("R1b1co"), AUJ);

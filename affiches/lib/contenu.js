@@ -6,7 +6,7 @@
  */
 import { createHash } from "node:crypto";
 import { DEFAUT_REGLAGES, PALETTE } from "./lien-affiches.js";
-import { etatSortie, suiteSerie, libelleSuite, vffApresVo } from "./statut.js";
+import { etatSortie, suiteSerie, libelleSuite, saisonAVenir, vffApresVo } from "./statut.js";
 import { douteStudio } from "./studios-vff.js";
 import { filmRecent, prochaineVff, vffEstimee } from "./qualite.js";
 import { jourParis } from "./jour.js";
@@ -85,9 +85,31 @@ const AUTRES_NOTES = {
 };
 const SITES = ["rt", "mc", "lb", "mal"];
 
+/**
+ * Les saisons déjà sorties : datées d'aujourd'hui au plus tard, ou pas après celle du dernier épisode diffusé. TMDB liste
+ * aussi les saisons seulement annoncées (One Piece : une saison 3 sans date). Sans la liste des saisons : le compte connu.
+ */
+function saisonsSorties(facts, today) {
+  const liste = (facts.seasons || []).filter((s) => s.season_number >= 1);
+  if (!liste.length) return facts.seasonsCount;
+  return liste.filter((s) => (s.air_date && s.air_date <= today) || s.season_number <= facts.lastSeason).length;
+}
+
+/** La saison à venir (lib/statut.js) en clair ; `annee` : { saison, annee } connue ailleurs que chez TMDB. */
+function libelleAVenir(a, annee, today) {
+  if (!a) return null;
+  const debut = `SAISON ${a.saison}`;
+  if (a.date) return jours(today, a.date) <= 60 ? `${debut} BIENTÔT` : `${debut} LE ${jourMois(a.date, today)}`;
+  const connue = annee && annee.saison === a.saison && annee.annee >= today.slice(0, 4);
+  return connue ? `${debut} EN ${annee.annee}` : `${debut} ANNONCÉE`;
+}
+
 /** « 2 h 46 », « 45 min » (film) ; « 3 saisons », « 1 saison » (série) ; null si inconnu. */
-function dureeDe(facts) {
-  if (facts.type === "series") return facts.seasonsCount ? `${facts.seasonsCount} saison${facts.seasonsCount > 1 ? "s" : ""}` : null;
+function dureeDe(facts, today) {
+  if (facts.type === "series") {
+    const n = saisonsSorties(facts, today);
+    return n ? `${n} saison${n > 1 ? "s" : ""}` : null;
+  }
   const m = facts.runtime;
   if (!m) return null;
   return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`;
@@ -232,7 +254,7 @@ export function posterContent(facts, { imdbRating, rank, quality, notes, saga, s
     } else if (autres.length && r.note.style !== "grand") line.notes = autres;
     if (r.annee.on && facts.year) line.annee = facts.year;
     const pourCeType = r.duree.pour !== (facts.type === "series" ? "films" : "series");
-    const duree = r.duree.on && pourCeType ? dureeDe(facts) : null;
+    const duree = r.duree.on && pourCeType ? dureeDe(facts, today) : null;
     if (duree) line.duree = duree;
     if (r.age.on && facts.age) line.age = facts.age;
     if (plateforme && r.plateforme.place === "ligne") line.plateforme = plateforme;
@@ -254,6 +276,13 @@ export function posterContent(facts, { imdbRating, rank, quality, notes, saga, s
   // de plus fort à dire (priorités : lib/statut.js).
   const suite = suiteSerie(facts, today);
   if (r.statut.on && !libelle) libelle = libelleSuite(suite, r.statut);
+  // En dernier, la saison à venir d'une série déjà là : « SAISON 3 LE 12 MARS », « EN 2027 » ou « ANNONCÉE ».
+  if (r.statut.on && !libelle && !pasSorti) {
+    libelle = libelleAVenir(saisonAVenir(facts, today), facts.anneeSaison, today);
+    // En portrait, une date avec son année passerait sous le badge de qualité : sur deux lignes.
+    const long = !paysage && libelle && libelle.length > 19 && /^(SAISON \d+) (LE .+)$/.exec(libelle);
+    if (long) [libelle, libelle2] = [long[1], long[2]];
+  }
   // Le doute : VFF ou VFQ, les noms et les dates ne le disent pas (lib/qualite.js, avecDatesVff). Dessous, la date de la
   // sortie numérique française annoncée : la VFF arrive avec elle.
   // En abonnement sur une plateforme en France qui le double : la VFF, jamais le doute, même d'après une réponse des

@@ -109,6 +109,20 @@ export function dispoChezSoi(releases, langue, vod = null) {
 }
 
 /**
+ * Film en français encore au cinéma : sorti en salle (en France, sinon ailleurs) depuis moins de 4 mois ou à venir, sans
+ * aucune sortie numérique, en disque ou à la télé passée, et sur aucune plateforme en France. Les fichiers qui circulent
+ * ne sont pas une sortie (Coward, Les Misérables). La même règle que l'addon (worker/index.js, seulementAuCinema).
+ */
+export function seulementAuCinema(facts, today) {
+  if (facts.type === "series" || facts.originalLanguage !== "fr" || facts.abonnementVf || facts.plateformeFrance) return false;
+  const salle = releaseDates(facts.releases, [2, 3], ["FR"])[0] || releaseDates(facts.releases, [2, 3])[0];
+  if (!salle) return false;
+  const d = new Date(`${salle}T12:00:00Z`);
+  d.setUTCMonth(d.getUTCMonth() + 4);
+  return d.toISOString().slice(0, 10) > today && !releaseDates(facts.releases, [4, 5, 6]).some((x) => x <= today);
+}
+
+/**
  * Un vieux film : sorti il y a plus d'un an, où que ce soit (même ressorti ou annoncé à nouveau). Les avant-premières
  * de festival (type 1) ne comptent pas : un film y passe souvent un an avant sa sortie (Bad Apples), sauf s'il n'a
  * jamais eu que ça, il y a plus de deux ans. Pas un vieux film s'il sort bientôt au cinéma en France pour la première
@@ -257,6 +271,21 @@ export function suiteSerie(facts, today) {
   const n = facts.lastEpisodeNumber, t = saison ? saison.episode_count : null;
   const avance = !fin && facts.lastSeason >= 1 && Number.isInteger(n) && Number.isInteger(t) && n >= 1 && t > n ? { s: facts.lastSeason, n, t } : null;
   return { episode, fin, avance };
+}
+
+/**
+ * La saison à venir d'une série déjà là : celle qui suit la dernière diffusée, quand TMDB la liste. { saison, date },
+ * date null tant qu'il n'en donne pas (One Piece, saison 3) ; null sans saison à venir. Pas pour une série finie ou
+ * arrêtée, ni sans épisode depuis trois ans (de vieilles fiches gardent une saison jamais tournée).
+ */
+export function saisonAVenir(facts, today) {
+  if (facts.type !== "series" || FINS[facts.status] || !(facts.lastSeason >= 1)) return null;
+  if (!facts.lastEpisode || facts.lastEpisode < ajoute(today, -3 * 365)) return null;
+  const s = (facts.seasons || []).find((x) => x.season_number === facts.lastSeason + 1);
+  if (!s || (s.air_date && s.air_date <= today)) return null;
+  const premier = facts.nextSeason === s.season_number && facts.nextEpisodeNumber === 1 ? facts.nextEpisode : null;
+  const date = [premier, s.air_date].find((d) => d && d > today) || null;
+  return { saison: s.season_number, date };
 }
 
 /** Le libellé de la suite (priorités 2 et 3 ci-dessus), selon les réglages du statut ; null sans rien à dire. */
