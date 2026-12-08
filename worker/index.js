@@ -48,12 +48,13 @@ import { hallPage } from "./hall.js";
 import { routeCinemeta } from "./cinemeta.js";
 import { animesDe } from "./anilist.js";
 import { douteStudio } from "./studios-vff.js";
+import { trackersRegles, connexion, fichiersDuFilm, premiereVff } from "./trackers.js";
 import { wikidataDe } from "./wikidata.js";
 import { videosCinemeta, videosReduites, oublierCinemeta, decoupageCinemeta, decoupageParDates, comptesDifferents, ficheRecomptee } from "./episodes.js";
 import { routeJeu } from "./jeu.js";
 import { routeEtat } from "./etat.js";
 import { statique } from "./statique.js";
-import { smartSearch, prepareWords, isExact, norm, capQuery, genreQuery, filmography, sansObscurs } from "./search.js";
+import { smartSearch, prepareWords, isExact, norm, capQuery, genreQuery, filmography, sansObscurs, scoreOf } from "./search.js";
 import { imdbRating, notesImdb } from "./ratings.js";
 import { ROWS as FAC_ROWS, facultativeCatalogs, laureats, SAGA_IDS, SAGA_CATALOGS, sagaCatalog, inReleaseOrder } from "./facultatives.js";
 import { transfertPage } from "./transfert.js";
@@ -70,7 +71,7 @@ import { routeCpu } from "./cpu.js";
 import { routeReserve, nettoyerReserve } from "./reserve.js";
 import { looksDescriptive, aiTitles, aiMiss, resolveTitles, aiRecap, aiProfile, aiProfiles, aiRenewal, aiEnv, AI_WAIT_MS } from "./ai.js";
 
-const VERSION = "5.69.7";
+const VERSION = "5.70.3";
 // Format des réponses gardées dans le cache Cloudflare (pages de rangées, fiches) : à augmenter seulement quand
 // ce qu'elles contiennent change (champ ajouté, règle d'affichage…). Avec VERSION dans les clés, chaque mise à jour
 // vidait tous les caches d'un coup : pic d'appels TMDB et Gemini. Les réponses de Gemini ont leurs propres clés (ai.js).
@@ -1072,8 +1073,9 @@ async function lireVfLumio(env, cles) {
       const messages = streams.filter((s) => !s.url && !s.infoHash);
       const fichiers = await duBonFilm(env, cle, streams.filter((s) => !messages.includes(s) && !filmeEnSalle(s)), texte);
       // Les langues lues dans le fichier sont écrites en drapeaux : sans 🇫🇷, pas de VF, même si Lumio le garde (The
-      // Mongoose, le 4 novembre 2026 : un seul fichier, MULTI, « 🌍 🇬🇧 »). Sans aucun drapeau : on le croit.
-      const sansFrancais = (s) => /🌍|[\u{1F1E6}-\u{1F1FF}]{2}/u.test(texte(s)) && !texte(s).includes("🇫🇷");
+      // Mongoose, le 4 novembre 2026 : un seul fichier, MULTI, « 🌍 🇬🇧 »). « 💬 » : des sous-titres, pas le son (Scene, film
+      // tamoul, le 8 décembre 2026). Ni drapeau ni « 💬 » : on le croit.
+      const sansFrancais = (s) => /🌍|💬|[\u{1F1E6}-\u{1F1FF}]{2}/u.test(texte(s)) && !texte(s).includes("🇫🇷");
       const vraies = fichiers.filter((s) => !sansFrancais(s));
       if (vraies.length) return [cle, avisDesFichiers(vraies, texte)];
       if (fichiers.length) return [cle, { vf: false, sources: fichiers.length }];
@@ -1621,8 +1623,92 @@ export async function nouvellesVff(env) {
   return (results || []).map((r) => ({ cle: r.cle, t: r.t }));
 }
 
+/**
+ * La date d'arrivée de la VFF lue sur les trackers (worker/trackers.js), toutes les heures, sur les films de « Bientôt
+ * dispo » et « Dispo depuis peu » : la date vient du fichier, pas du jour où l'on a regardé (Toi, Moi et la Toscane, en
+ * VFF depuis le 17 août 2026, dit « depuis le 4 déc. »). Un film attendu (TRACKERS_AVANT jours avant sa date à
+ * TRACKERS_APRES après) est relu toutes les 2 heures, les autres une fois par jour ; TRACKERS_MAX par passage (50 appels
+ * sortants par requête). Trouvée, elle n'est plus jamais redemandée (table vff_trackers), et remise dans les avis si un
+ * autre l'a effacée. Rend { vus, relus, vff : [clés] }.
+ */
+const TRACKERS_MAX = 12, TRACKERS_AVANT = 5, TRACKERS_APRES = 7, TRACKERS_PAUSE_MS = 1500;
+// un peu moins que 2 h et qu'un jour : le réveil ne tombe pas à la seconde près
+const TRACKERS_PROCHE_MS = 110 * 60000, TRACKERS_LOIN_MS = 23 * 3600000;
+let trackersPrets = null;
+const preparerTrackers = (env) => (trackersPrets = trackersPrets || env.LIENS.prepare(
+  "CREATE TABLE IF NOT EXISTS vff_trackers (cle TEXT PRIMARY KEY, jour TEXT, t INTEGER NOT NULL)").run()
+  .catch((e) => { trackersPrets = null; throw e; }));
+export async function tourneeTrackers(env, lire, { now = Date.now(), pause = TRACKERS_PAUSE_MS } = {}) {
+  const rien = { vus: 0, relus: 0, vff: [] };
+  if (!env.LIENS || !trackersRegles(env)) return rien;
+  const films = new Map();
+  for (const [rangee, skips] of [["accueil-vod-bientot", [0, 20, 40]], ["accueil-vod-semaine", [0, 20]]]) {
+    for (const skip of skips) {
+      let metas = [];
+      try { metas = ((await lire(`/catalog/movie/${rangee}${skip ? `/skip=${skip}` : ""}.json`)) || {}).metas || []; } catch (e) { break; }
+      for (const m of metas) {
+        if (/^tt\d{1,10}$/.test(m.id || "")) films.set(`movie/${m.id}`, { cle: `movie/${m.id}`, imdb: m.id, jour: String(m.released || "").slice(0, 10) });
+      }
+      if (metas.length < 20) break;
+    }
+  }
+  if (!films.size) return rien;
+  await preparerTrackers(env);
+  const cles = [...films.keys()];
+  const { results } = await env.LIENS.prepare(`SELECT cle, jour, t FROM vff_trackers WHERE cle IN (${cles.map((_, i) => `?${i + 1}`).join(", ")})`).bind(...cles).all();
+  const notes = new Map((results || []).map((r) => [r.cle, r]));
+
+  // Les VFF déjà trouvées qu'un autre avis a effacées (Lumio relu sans elle) : remises, sans rien redemander.
+  const trouvees = cles.filter((c) => notes.get(c) && notes.get(c).jour);
+  const gardes = await lireAvisGardes(env, trouvees);
+  const aEcrire = new Map(trouvees.filter((c) => {
+    const a = (gardes.get(c) || {}).avis;
+    return !(a && a.vff && a.vffDepuis && a.vffDepuis <= notes.get(c).jour);
+  }).map((c) => [c, notes.get(c).jour]));
+
+  const avant = addDays(parisToday(), -TRACKERS_APRES), apres = addDays(parisToday(), TRACKERS_AVANT);
+  const choisis = [...films.values()]
+    .filter((f) => !(notes.get(f.cle) || {}).jour)
+    .map((f) => ({ ...f, proche: f.jour >= avant && f.jour <= apres, t: (notes.get(f.cle) || {}).t || 0 }))
+    .filter((f) => now - f.t >= (f.proche ? TRACKERS_PROCHE_MS : TRACKERS_LOIN_MS))
+    .sort((a, b) => b.proche - a.proche || a.t - b.t)
+    .slice(0, TRACKERS_MAX);
+
+  const lus = [];
+  if (choisis.length) {
+    const { cookie, erreur } = await connexion(env);
+    if (erreur) return { ...rien, vus: films.size, erreur };
+    for (const [i, f] of choisis.entries()) {
+      if (i && pause) await new Promise((r) => setTimeout(r, pause));
+      const d = await tmdb(env, `/find/${f.imdb}`, { external_source: "imdb_id" }).catch(() => null);
+      const film = d && (d.movie_results || [])[0];
+      if (!film) continue;
+      const fichiers = await fichiersDuFilm(env, cookie, film);
+      if (!fichiers) continue;
+      const jour = premiereVff(fichiers, film.id);
+      lus.push([f.cle, jour]);
+      if (jour) aEcrire.set(f.cle, jour);
+    }
+  }
+
+  if (aEcrire.size) {
+    await garderAvis(env, [...aEcrire].map(([cle, jour]) => {
+      const a = (gardes.get(cle) || {}).avis || {};
+      return [cle, { avis: { vf: true, vff: true, sources: Math.max(1, a.sources || 0), ...(a.qualite ? { qualite: a.qualite } : {}), l: AVIS_FORMAT, vffDepuis: jour, vffVu: jour }, t: now, depuis: null }];
+    }));
+  }
+  if (lus.length) {
+    const sql = "INSERT INTO vff_trackers (cle, jour, t) VALUES (?1, ?2, ?3) ON CONFLICT(cle) DO UPDATE SET jour = ?2, t = ?3";
+    await env.LIENS.batch(lus.map(([cle, jour]) => env.LIENS.prepare(sql).bind(cle, jour, now)));
+  }
+  // Les affiches redessinées tout de suite : seulement pour une VFF qui vient d'arriver.
+  const vff = lus.filter(([, jour]) => jour).map(([cle]) => cle);
+  await noterNouvellesVff(env, vff.filter((c) => aEcrire.get(c) >= addDays(parisToday(), -3))).catch((e) => console.warn(`nouvelles VFF : ${e && e.message}`));
+  return { vus: films.size, relus: lus.length, vff };
+}
+
 /** Pour les tests : oublie les plafonds atteints et la table des avis déjà préparée. */
-export const oublierAvis = () => { plafondsAtteints.clear(); avisPret = null; budgetPret = null; };
+export const oublierAvis = () => { plafondsAtteints.clear(); avisPret = null; budgetPret = null; joursPrets = null; nouvellesPret = null; trackersPrets = null; };
 
 async function lireVf(env, cles) {
   try {
@@ -1655,6 +1741,7 @@ function filmRecent(releases, today) {
  *                                 américain n'est pas sorti, on ne dit pas « Pas encore en VF »)
  *   « Dispo vers le 3 déc. »      pas de date annoncée : estimation (salle + la fenêtre du distributeur américain,
  *                                 sans le nommer)
+ *   « Dispo le 8 déc. · VF pas encore confirmée »   le jour même, sources sans VF
  *   « Dispo depuis le 9 oct. »    date passée depuis moins de 60 jours
  *   « Aucune date »               date passée, sources sans VF (Buddy) : on ne sait pas quand la VF viendra ; sauf
  *                                 si la France le dit (vffApresVo : « Dispo vers le 14 févr. », Malfaisante)
@@ -1683,7 +1770,7 @@ function noteDeSortie(releases, langue, today, etat = {}, vod = null) {
     const doute = etat.vffLe ? `VFQ possible · VFF ${etat.vffVers ? "vers le" : "le"} ${shortDate(etat.vffLe)}` : "VFQ possible";
     // Pas encore sorti chez soi, à une date annoncée : elle reste écrite (Clayface, le 8 décembre).
     const chezSoi = dispoChezSoi(releases || [], langue, vod);
-    return chezSoi.date && !chezSoi.vers && chezSoi.date > today ? `${doute} · Dispo le ${shortDate(chezSoi.date)}` : doute;
+    return chezSoi.date && !chezSoi.vers && chezSoi.date >= today ? `${doute} · Dispo le ${shortDate(chezSoi.date)}` : doute;
   }
   if (etat.vff && langue !== "fr" && filmRecent(releases, today)) {
     const avance = !!vffApresVo(releases || [], today) ? " · en avance" : "";
@@ -1699,6 +1786,8 @@ function noteDeSortie(releases, langue, today, etat = {}, vod = null) {
   // « Pas encore en VF », et seulement une fois le fichier sorti. Vieux film (L'Étrange Noël de monsieur Jack, en VF
   // sur Disney+) : évidemment dispo, rien à dire.
   if (!connuPasse && etat.vf) return filmRecent(releases, today) ? "Déjà dispo" : "";
+  // Le jour même, le fichier peut encore arriver : la date reste, l'Agenda d'AppTV garde le film à aujourd'hui.
+  if (etat.vo && !etat.vf && !vers && date === today && langue !== "fr") return `Dispo le ${shortDate(date)} · VF pas encore confirmée`;
   // Le fichier américain est sorti sans VF : plus de date à attendre (on ne sait pas quand la VF viendra) ; jamais la
   // VO (seule la VF compte).
   if (etat.vo && !etat.vf && !(date > today)) {
@@ -1788,6 +1877,8 @@ async function toMetas(env, ctx, results, kind, opts, today) {
     // En VO seulement : la VFF à sa date française, si on la connaît (vffApresVo).
     const apresVo = vo ? vffApresVo(infos[i].releases, today) : null;
     const date = it.release_date || it.first_air_date || "";
+    // Sorti chez soi aujourd'hui, VF pas encore sûre (releaseNote) : reste dans « Bientôt dispo », en tête.
+    const jourJ = !!lu && (!lu.vf || !!lu.vfqPossible) && !chezSoi.vers && chezSoi.date === today && it.original_language !== "fr";
     // Films : quand ils deviennent regardables (« Les plus attendus » : quand ils sortent au cinéma) ;
     // séries : l'épisode de la semaine.
     const note = kind !== "movie" ? episodeNote(infos[i].episode, today)
@@ -1799,7 +1890,7 @@ async function toMetas(env, ctx, results, kind, opts, today) {
     // complète ») devient la date de dispo plutôt que la sortie en salle.
     const dispo = chezSoi.date;
     const shownDate = opts.upcoming ? cinemaHere(infos[i].releases, opts.region, today) || date
-      : apresVo ? apresVo.date : dispo && dispo > today ? dispo : date;
+      : jourJ ? today : apresVo ? apresVo.date : dispo && dispo > today ? dispo : date;
     // Séries : identifiant TMDB direct. Avec l'identifiant IMDb, Nuvio refait la
     // correspondance IMDb → TMDB et tombe parfois sur une autre série (fiches TMDB
     // en double, ex. « Frères d'armes » affiché avec l'image d'une telenovela).
@@ -1843,6 +1934,7 @@ async function toMetas(env, ctx, results, kind, opts, today) {
       _vo: vo,
       // Sa VFF, annoncée ou estimée par la France (vffApresVo) : range « Bientôt dispo » à ce jour-là.
       _voVff: apresVo ? apresVo.date : "",
+      _jourJ: jourJ,
     };
     return meta;
   }).filter((_, i) => !tropDur(cnc ? ageFinal(infos[i], cnc[results[i].id]) : infos[i].age, opts.cfg));
@@ -1929,7 +2021,7 @@ export const oublierScenes = SCENES.oublier;
 const tropDur = (age, cfg) => Boolean(cfg && cfg.f && age != null && age > cfg.f);
 
 /** Une fiche sans les champs internes de toMetas (« _digital »…), telle qu'envoyée à Nuvio. */
-const sansInternes = ({ _digital, _guess, _vf, _vfLu, _vffSur, _vffDepuis, _vfq, _vffLe, _dejaVf, _vo, _voVff, ...m }) => m;
+const sansInternes = ({ _digital, _guess, _vf, _vfLu, _vffSur, _vffDepuis, _vfq, _vffLe, _dejaVf, _vo, _voVff, _jourJ, ...m }) => m;
 
 /** Paramètres TMDB d'une recherche « discover », avec les règles de qualité communes
  *  et les réglages de la config (pays, genres masqués, note et année minimales, famille). */
@@ -2444,7 +2536,8 @@ export async function candidatsVf(env, def, kind, today, opts) {
   for (let page = 1; page <= VF_PAGES_TMDB; page++) {
     const parPage = { ...base, page };
     const reqs = [tmdb(env, "/discover/movie", { ...parPage, with_release_type: "4",
-      "release_date.gte": addDays(today, def.digital[0]), "release_date.lte": addDays(today, def.digital[1]) }, opts.lang)];
+      // « Bientôt dispo » : dès aujourd'hui, les sorties du jour pas encore en VF y restent (_jourJ).
+      "release_date.gte": addDays(today, future ? 0 : def.digital[0]), "release_date.lte": addDays(today, def.digital[1]) }, opts.lang)];
     // Sorties en salle dont la sortie chez soi (annoncée ou estimée) peut tomber dans la fenêtre : de la plus longue à la
     // plus courte fenêtre des distributeurs (la même table que dispoChezSoi, déjà lue pour les fiches de la page). Pour
     // « Dispo depuis peu » aussi : la recherche de TMDB ignore une sortie numérique ajoutée le jour même (Verity, le 27
@@ -2549,6 +2642,8 @@ function trierRangeeVf(def, today, metas) {
     || (future || m._vfLu ? m._guess : "");
   // « Bientôt dispo » : à la fin, ceux dont on ne sait pas quand la VF viendra (pas encore en VF, doute sans date française).
   const sansDate = (m) => (m._vo && !m._voVff) || (m._vfq && !m._vffLe);
+  // Et avant tous, ceux qui sortent aujourd'hui sans VF sûre (_jourJ).
+  const rang = (m) => (m._jourJ ? 0 : sansDate(m) ? 2 : 1);
   // « Sorties en VOSTFR » (rangée à cocher) : l'inverse de « Dispo depuis peu », les films déjà chez soi dont les sources
   // n'ont pas la VF (_vo), du plus récent au plus ancien ; ceux qui l'ont reçue depuis en sortent d'eux-mêmes.
   if (def.vostfr) {
@@ -2561,7 +2656,7 @@ function trierRangeeVf(def, today, metas) {
     // « Bientôt dispo » : sans ceux déjà regardables en VF (sources VF, ou plateforme en France : date TMDB en retard).
     .filter((m) => !(future && m._dejaVf && !m._vfq))
     // « Bientôt dispo » : les dates les plus proches d'abord, « Aucune date » et le doute sans date française à la fin.
-    .sort((a, b) => (future ? (sansDate(a) !== sansDate(b) ? (sansDate(a) ? 1 : -1) : when(a) === when(b) ? 0 : when(a) < when(b) ? -1 : 1) : when(a) === when(b) ? 0 : when(a) > when(b) ? -1 : 1))
+    .sort((a, b) => (future ? (rang(a) !== rang(b) ? rang(a) - rang(b) : when(a) === when(b) ? 0 : when(a) < when(b) ? -1 : 1) : when(a) === when(b) ? 0 : when(a) > when(b) ? -1 : 1))
     .map(sansInternes);
 }
 
@@ -2598,19 +2693,27 @@ function searchWords() {
   return WORDS;
 }
 
+/** Date d'il y a trois ans (AAAA-MM-JJ) : avant, un titre presque sans votes est oublié. */
+const ilYa3Ans = () => new Date(Date.now() - 3 * 365 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+
 /**
  * La recherche (chercher), le titre tapé en entier devant : « dans l'ombre » donnait « Dans l'ombre des Tudors »
  * d'abord, et un titre peu connu pris pour une description (« un homme en fuite ») disparaissait derrière les
  * propositions de Gemini. Identique en entier, article compris, à partir de deux mots (« nolan » garde ses films) ;
- * pas pour un genre ni pour une personne reconnue.
+ * pas pour un genre ni pour une personne reconnue. Pas non plus un vieux titre presque sans votes devant un titre connu
+ * qui contient les mots tapés : « silver surfer » mettait le court métrage de 1972 (1 vote) devant Les 4 Fantastiques
+ * et le Surfer d'argent (8 700 votes). Un titre récent reste devant (« Dans l'ombre », 2024, 5 votes).
  */
 async function runSearch(env, type, query, page, opts, trace) {
   const vus = { titres: [], stats: {} };
   const trouves = await chercher(env, type, query, page, opts, trace, vus);
   const q = norm(capQuery(query));
   if (page !== 1 || q.split(" ").length < 2 || vus.stats.personne || genreQuery(query, type)) return trouves;
+  const connuProche = trouves.some((it) => (it.vote_count || 0) >= 300 && scoreOf(query, it) >= 0.75);
+  const oublie = (it) => (it.vote_count || 0) < 100 && (it.release_date || it.first_air_date || "9999") < ilYa3Ans();
   const identiques = vus.titres.filter((it) => it.poster_path && (it.vote_count > 0 || it.popularity >= 2)
-    && [it.title, it.name, it.original_title, it.original_name].some((t) => t && norm(t) === q));
+    && [it.title, it.name, it.original_title, it.original_name].some((t) => t && norm(t) === q)
+    && !(connuProche && oublie(it)));
   const seen = new Set();
   return [...identiques, ...trouves].filter((it) => !seen.has(it.id) && seen.add(it.id));
 }
@@ -2679,7 +2782,7 @@ async function chercher(env, type, query, page, opts, trace, vus) {
     // mieux, le personnage ou la personne la plus connue : ses titres passent devant, sauf s'il désigne la même
     // personne (« nolan »). Gardé 7 jours, sans quota.
     const exactConnu = classic.some((it) => isExact(query, it) && (it.vote_count || 0) >= 300);
-    if (court && !exactConnu && (stats.personne || !stats.sure)) {
+    if (court && !exactConnu && ((stats.personne && !stats.personneConnue) || !stats.sure)) {
       const refs = await wikidataDe(query);
       if (refs === null) opts.partial = true;
       const autre = refs && refs.length && !(refs[0].type === "person" && refs[0].id === stats.personne);
@@ -3719,6 +3822,8 @@ export default {
       if (t.getUTCMinutes() < 5 && TOURNEES_JOUR_UTC.includes(t.getUTCHours())) lancerTourneeVfq(env, ctx);
       // Toutes les heures, à la demie : les films qui sortent demain (tourneeVeille).
       if (t.getUTCMinutes() >= 30 && t.getUTCMinutes() < 35) lancerTourneeVfq(env, ctx, true);
+      // Toutes les heures, au quart : la date d'arrivée de la VFF sur les trackers (tourneeTrackers).
+      if (t.getUTCMinutes() >= 15 && t.getUTCMinutes() < 20 && trackersRegles(env)) lancerTournee(env, ctx, "/vfq/tournee?trackers=1");
       return;
     }
     // Une demande à soi-même par photo (liaison SELF : chacune son budget de 50 appels sortants), sinon ici.
@@ -3737,8 +3842,11 @@ const CRON_TOPS = "tops";
 const TOURNEES_JOUR_UTC = [6, 9, 12, 15, 18, 21];
 /** Les films « VFQ possible » : une VFF sortie depuis (tourneeVfq). Par SELF : son propre budget d'appels. */
 function lancerTourneeVfq(env, ctx, veille = false) {
+  lancerTournee(env, ctx, `/vfq/tournee${veille ? "?veille=1" : ""}`);
+}
+function lancerTournee(env, ctx, chemin) {
   if (!env.SELF) return;
-  ctx.waitUntil(triCle(env).then((cle) => env.SELF.fetch(new Request(`https://self/vfq/tournee${veille ? "?veille=1" : ""}`, { method: "POST", headers: { "x-tri": cle } })))
+  ctx.waitUntil(triCle(env).then((cle) => env.SELF.fetch(new Request(`https://self${chemin}`, { method: "POST", headers: { "x-tri": cle } })))
     .catch((e) => console.warn(`tournée VFQ : ${e && e.message}`)));
 }
 
@@ -3900,7 +4008,7 @@ const app = {
         ctx, lang: langOf(cfg), region: cfg.g, aiModel: url.searchParams.get("model") || undefined, aiFresh: url.searchParams.has("fresh"),
         aiThinking: url.searchParams.get("thinking") || undefined,
       }, trace);
-      trace.final = out.map((it) => `${it.title || it.name} (${(it.release_date || it.first_air_date || "").slice(0, 4)})`);
+      trace.final = sansObscurs(out, q, parisToday()).map((it) => `${it.title || it.name} (${(it.release_date || it.first_air_date || "").slice(0, 4)})`);
       return json(trace, 0);
     }
     // Saison suivante d'une série d'après les actualités (réponse de Gemini, erreurs) : /debug/renewal/<id TMDB>
@@ -3994,6 +4102,11 @@ const app = {
         const res = ACTIF ? await fetch(SERVEUR_ADDON + p) : await app.fetch(new Request(url.origin + p), env, ctx);
         return res.ok ? res.json() : null;
       };
+      if (url.searchParams.get("trackers")) {
+        const r = await tourneeTrackers(env, lire);
+        console.log(`trackers : ${r.relus} lus sur ${r.vus}, ${r.vff.length} VFF${r.erreur ? `, ${r.erreur}` : ""}`);
+        return json(r, 0);
+      }
       return json(await (url.searchParams.get("veille") ? tourneeVeille : tourneeVfq)(env, lire), 0);
     }
     // Les listes Top du jour, lues une fois par jour par les copies sans clé TOP_10_KEY (prendreTops) : les mêmes que
