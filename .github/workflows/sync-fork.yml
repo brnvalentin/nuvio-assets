@@ -3,9 +3,7 @@ on:
   schedule:
     - cron: '0 14 * * *'
   workflow_dispatch:
-permissions:
   contents: write
-    workflows: write
 jobs:
   sync:
     runs-on: ubuntu-latest
