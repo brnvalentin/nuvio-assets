@@ -73,7 +73,8 @@ jobs:
       - name: Scrapling (RS Doublage, site du CNC)
         # Sans lui : pas de preuve de VF par RS Doublage (les films passent par l'avis de l'addon) ni de visas récents.
         continue-on-error: true
-        run: pip install "scrapling[fetchers]==0.5.1"
+        # Versions et empreintes figées, dépendances comprises : ce passage peut écrire dans le dépôt.
+        run: pip install --require-hashes -r scripts/requirements-collecte.txt
       - name: Vieux films sans VF (« SANS VF » sur les affiches)
         id: sansvf
         # En échec, ce qui a été lu est gardé et la liste de la veille reste valable (bilan en rouge).
@@ -103,6 +104,13 @@ jobs:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
         run: python scripts/build_bandes_annonces.py
+      - name: Edits (API YouTube officielle)
+        # Après les bandes-annonces : elles passent d'abord sur le plafond de recherches du jour. Sans clé : rien.
+        continue-on-error: true
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          YOUTUBE_API_KEY_EDITS: ${{ secrets.YOUTUBE_API_KEY_EDITS }}
+        run: python scripts/build_edits.py
       - name: Enregistrer
         run: |
           git config user.name "github-actions[bot]"

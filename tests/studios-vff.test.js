@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { fakeD1 } from "./support/d1.mjs";
 
 test("grands studios et indépendants, d'après les films vérifiés le 3 décembre 2026", () => {
-  for (const s of ["Legendary Pictures", "20th Century Studios", "Columbia Pictures", "Universal Pictures", "Paramount Pictures", "DreamWorks Animation", "Amazon MGM Studios"]) assert.ok(grandStudio([s]), s);
+  for (const s of ["Legendary Pictures", "20th Century Studios", "Columbia Pictures", "Universal Pictures", "Paramount Pictures", "DreamWorks Animation", "Amazon MGM Studios", "3000 Pictures"]) assert.ok(grandStudio([s]), s);
   for (const s of ["A24", "NEON", "Focus Features", "Orion Pictures", "StudioCanal", "Black Bear Pictures", "Annapurna Pictures", "Blumhouse Atomic", "Sony Pictures Classics"]) assert.ok(!grandStudio([s]), s);
   assert.ok(grandStudio([]));
 });
@@ -43,6 +43,14 @@ test("indépendant avant sa date française : VFQ possible, pas dans « Dispo de
   assert.deepEqual(await rangee(), []);
   const meta = (await (await worker.fetch(new Request("https://x/meta/movie/tt901.json"), env, { waitUntil: () => {} })).json()).meta;
   assert.match(meta.description, /^📅 VFQ possible/u);
+});
+
+test("indépendant, mais VFF franche sur les trackers : crue", async () => {
+  studio = "A24";
+  env.LIENS.avis.set("movie/tt901", { cle: "movie/tt901", avis: JSON.stringify({ vf: true, vff: true, franche: true, sources: 5, l: 4, vffDepuis: jour(-3), vffVu: jour(-3) }), t: Date.now(), depuis: null });
+  assert.deepEqual(await rangee(), ["Film"]);
+  const meta = (await (await worker.fetch(new Request("https://x/meta/movie/tt901.json"), env, { waitUntil: () => {} })).json()).meta;
+  assert.doesNotMatch(meta.description, /VFQ possible/u);
 });
 
 test("la même règle chez les affiches", () => {

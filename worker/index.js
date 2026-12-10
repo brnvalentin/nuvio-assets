@@ -48,7 +48,7 @@ import { hallPage } from "./hall.js";
 import { routeCinemeta } from "./cinemeta.js";
 import { animesDe } from "./anilist.js";
 import { douteStudio } from "./studios-vff.js";
-import { trackersRegles, connexion, fichiersDuFilm, premiereVff } from "./trackers.js";
+import { trackersRegles, connexion, fichiersDuFilm, premiereVff, vffFranche } from "./trackers.js";
 import { wikidataDe } from "./wikidata.js";
 import { videosCinemeta, videosReduites, oublierCinemeta, decoupageCinemeta, decoupageParDates, comptesDifferents, ficheRecomptee } from "./episodes.js";
 import { routeJeu } from "./jeu.js";
@@ -71,7 +71,7 @@ import { routeCpu } from "./cpu.js";
 import { routeReserve, nettoyerReserve } from "./reserve.js";
 import { looksDescriptive, aiTitles, aiMiss, resolveTitles, aiRecap, aiProfile, aiProfiles, aiRenewal, aiEnv, AI_WAIT_MS } from "./ai.js";
 
-const VERSION = "5.70.3";
+const VERSION = "5.70.4";
 // Format des réponses gardées dans le cache Cloudflare (pages de rangées, fiches) : à augmenter seulement quand
 // ce qu'elles contiennent change (champ ajouté, règle d'affichage…). Avec VERSION dans les clés, chaque mise à jour
 // vidait tous les caches d'un coup : pic d'appels TMDB et Gemini. Les réponses de Gemini ont leurs propres clés (ai.js).
@@ -855,7 +855,7 @@ const avisPhotoUtile = (lu) => !(lu && (lu.vff || lu.quebec));
 function avecAvis(lu, a) {
   if (a.vff) {
     const { vfqPossible, vffImpossible, vffLe, vffVers, quebec, incruste, ...reste } = lu || {};
-    return { ...reste, vf: true, vff: true, sources: Math.max(1, a.sources || 0), ...(a.vffDepuis ? { vffDepuis: a.vffDepuis } : {}), ...(a.vffVu ? { vffVu: a.vffVu } : {}) };
+    return { ...reste, vf: true, vff: true, sources: Math.max(1, a.sources || 0), ...(a.vffDepuis ? { vffDepuis: a.vffDepuis } : {}), ...(a.vffVu ? { vffVu: a.vffVu } : {}), ...(a.franche ? { franche: true } : {}) };
   }
   if (lu && lu.quebec) return lu;
   return douteux({ ...(lu || {}), vf: a.vf, sources: Math.max(1, a.sources || 0) });
@@ -888,6 +888,12 @@ async function sourcesVf(env, imdbs, lire = lireVf) {
   const vus = await avecAvisPhoto(env, "movie", new Map(ids.map((i) => [i, lus.get("movie/" + i)]).filter(([, x]) => x)), lire);
   if (lire !== lireVf) return vus;
   const avecJour = await avecAvisDuJour(env, vus, ids.map((i) => [i, "movie/" + i]));
+  // Torrentio sûr (vff) : aucun avis demandé, mais la VFF franche des trackers est dans celui gardé.
+  const sures = [...avecJour].filter(([, lu]) => lu && lu.vff && !lu.franche).map(([imdb]) => imdb);
+  const gardes = await lireAvisGardes(env, sures.map((i) => "movie/" + i));
+  for (const imdb of sures) {
+    if (((gardes.get("movie/" + imdb) || {}).avis || {}).franche) avecJour.set(imdb, { ...avecJour.get(imdb), franche: true });
+  }
   await arriveesVff(env, avecJour);
   return avecJour;
 }
@@ -1246,7 +1252,7 @@ async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
   const aVerifier = new Map();
   cles.forEach((cle, i) => {
     const d = enCache[i];
-    if (bon(d) && (d.avis.vff || !d.avis.vf)) avis.set(cle, sansFormat(d.avis));
+    if (bon(d) && (d.avis.franche || !d.avis.vf)) avis.set(cle, sansFormat(d.avis));
     else { manque.push(cle); if (d) vieux.set(cle, d); if (bon(d)) aVerifier.set(cle, d); }
   });
   // La mémoire commune : un titre déjà demandé ailleurs (un autre centre de données) n'est pas redemandé.
@@ -1303,7 +1309,7 @@ async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
     // Le premier jour où cette VFF a été vue (vffVu), même au premier avis : la date d'une VFF en avance sur sa date
     // française, pour l'Agenda d'AppTV (releaseNote). Une VFF perdue puis revenue repart de ce jour-là.
     const vffVu = !a.vff ? null : (avant && avant.vff && avant.vffVu) || vffDepuis || parisToday();
-    return [cle, { avis: { ...a, l: AVIS_FORMAT, ...(vffDepuis ? { vffDepuis } : {}), ...(vffVu ? { vffVu } : {}) }, t: now, depuis: a.vf ? null : (v && v.avis && v.avis.vf === false && v.depuis) || now }];
+    return [cle, { avis: { ...a, l: AVIS_FORMAT, ...(vffDepuis ? { vffDepuis } : {}), ...(vffVu ? { vffVu } : {}), ...(a.vff && avant && avant.franche ? { franche: true } : {}) }, t: now, depuis: a.vf ? null : (v && v.avis && v.avis.vf === false && v.depuis) || now }];
   });
   await garderAvis(env, neufs);
   for (const [cle, d] of neufs) avis.set(cle, sansFormat(d.avis));
@@ -1628,8 +1634,8 @@ export async function nouvellesVff(env) {
  * dispo » et « Dispo depuis peu » : la date vient du fichier, pas du jour où l'on a regardé (Toi, Moi et la Toscane, en
  * VFF depuis le 17 août 2026, dit « depuis le 4 déc. »). Un film attendu (TRACKERS_AVANT jours avant sa date à
  * TRACKERS_APRES après) est relu toutes les 2 heures, les autres une fois par jour ; TRACKERS_MAX par passage (50 appels
- * sortants par requête). Trouvée, elle n'est plus jamais redemandée (table vff_trackers), et remise dans les avis si un
- * autre l'a effacée. Rend { vus, relus, vff : [clés] }.
+ * sortants par requête). Trouvée et franche (vffFranche), elle n'est plus redemandée ; pas encore franche, le film
+ * reste relu au même rythme. Le jour est gardé (table vff_trackers), et remis dans les avis si un autre l'a effacé. Rend { vus, relus, vff : [clés] }.
  */
 const TRACKERS_MAX = 12, TRACKERS_AVANT = 5, TRACKERS_APRES = 7, TRACKERS_PAUSE_MS = 1500;
 // un peu moins que 2 h et qu'un jour : le réveil ne tombe pas à la seconde près
@@ -1667,8 +1673,9 @@ export async function tourneeTrackers(env, lire, { now = Date.now(), pause = TRA
   }).map((c) => [c, notes.get(c).jour]));
 
   const avant = addDays(parisToday(), -TRACKERS_APRES), apres = addDays(parisToday(), TRACKERS_AVANT);
+  const franches = new Set(trouvees.filter((c) => ((gardes.get(c) || {}).avis || {}).franche));
   const choisis = [...films.values()]
-    .filter((f) => !(notes.get(f.cle) || {}).jour)
+    .filter((f) => !((notes.get(f.cle) || {}).jour && franches.has(f.cle)))
     .map((f) => ({ ...f, proche: f.jour >= avant && f.jour <= apres, t: (notes.get(f.cle) || {}).t || 0 }))
     .filter((f) => now - f.t >= (f.proche ? TRACKERS_PROCHE_MS : TRACKERS_LOIN_MS))
     .sort((a, b) => b.proche - a.proche || a.t - b.t)
@@ -1685,25 +1692,28 @@ export async function tourneeTrackers(env, lire, { now = Date.now(), pause = TRA
       if (!film) continue;
       const fichiers = await fichiersDuFilm(env, cookie, film);
       if (!fichiers) continue;
-      const jour = premiereVff(fichiers, film.id);
+      const jour = premiereVff(fichiers, film.id) || (notes.get(f.cle) || {}).jour || null;
+      if (jour && vffFranche(fichiers, film.id)) franches.add(f.cle);
       lus.push([f.cle, jour]);
       if (jour) aEcrire.set(f.cle, jour);
     }
   }
 
+  for (const [c, d] of await lireAvisGardes(env, [...aEcrire.keys()].filter((c) => !gardes.has(c)))) gardes.set(c, d);
+
   if (aEcrire.size) {
     await garderAvis(env, [...aEcrire].map(([cle, jour]) => {
       const a = (gardes.get(cle) || {}).avis || {};
-      return [cle, { avis: { vf: true, vff: true, sources: Math.max(1, a.sources || 0), ...(a.qualite ? { qualite: a.qualite } : {}), l: AVIS_FORMAT, vffDepuis: jour, vffVu: jour }, t: now, depuis: null }];
+      return [cle, { avis: { vf: true, vff: true, sources: Math.max(1, a.sources || 0), ...(a.qualite ? { qualite: a.qualite } : {}), ...(franches.has(cle) ? { franche: true } : {}), l: AVIS_FORMAT, vffDepuis: jour, vffVu: jour }, t: now, depuis: null }];
     }));
   }
   if (lus.length) {
     const sql = "INSERT INTO vff_trackers (cle, jour, t) VALUES (?1, ?2, ?3) ON CONFLICT(cle) DO UPDATE SET jour = ?2, t = ?3";
     await env.LIENS.batch(lus.map(([cle, jour]) => env.LIENS.prepare(sql).bind(cle, jour, now)));
   }
-  // Les affiches redessinées tout de suite : seulement pour une VFF qui vient d'arriver.
+  // Les affiches redessinées tout de suite : seulement pour une VFF qui vient d'arriver, ou devenue franche.
   const vff = lus.filter(([, jour]) => jour).map(([cle]) => cle);
-  await noterNouvellesVff(env, vff.filter((c) => aEcrire.get(c) >= addDays(parisToday(), -3))).catch((e) => console.warn(`nouvelles VFF : ${e && e.message}`));
+  await noterNouvellesVff(env, vff.filter((c) => franches.has(c) || aEcrire.get(c) >= addDays(parisToday(), -3))).catch((e) => console.warn(`nouvelles VFF : ${e && e.message}`));
   return { vus: films.size, relus: lus.length, vff };
 }
 
@@ -1748,9 +1758,10 @@ function filmRecent(releases, today) {
  *   « Déjà dispo »                en VF avant la date (sources VF, ou plateforme en France quand on n'a pas lu les sources)
  *   « Dispo en VFF depuis le 11 nov. »   la VFF prouvée par les noms des sources (vff : TRUEFRENCH, VFF, VF2…), vue
  *                                 arriver ce jour-là (vffDepuis : l'avis d'avant disait autre chose), depuis moins de
- *                                 60 jours ; « · en avance » avant sa date française (vffApresVo). AppTV range le film
+ *                                 60 jours ; « · en avance » arrivée avant la sortie numérique américaine. AppTV range le film
  *                                 à ce jour-là dans l'Agenda.
- *   « Déjà dispo en VFF · en avance »   la même VFF avant sa date française, arrivée jamais observée : aucune date.
+ *   « Déjà dispo en VFF »         la même VFF avant sa date française (vffApresVo), arrivée jamais observée : aucune
+ *                                 date ; « · en avance » tant que la sortie numérique américaine est à venir.
  *                                 Commence par « Déjà dispo » : AppTV le montre en vert, sans rendez-vous.
  * etat = { vf: sources VF (ou plateforme en France en VF, sources pas lues), vo: sources sans VF, surPlateforme: sur
  * une plateforme en France sans savoir si c'est en VF (sources pas lues) }. vod = estimationDe (voir dispoChezSoi).
@@ -1773,12 +1784,14 @@ function noteDeSortie(releases, langue, today, etat = {}, vod = null) {
     return chezSoi.date && !chezSoi.vers && chezSoi.date >= today ? `${doute} · Dispo le ${shortDate(chezSoi.date)}` : doute;
   }
   if (etat.vff && langue !== "fr" && filmRecent(releases, today)) {
-    const avance = !!vffApresVo(releases || [], today) ? " · en avance" : "";
+    const avantLaFrance = !!vffApresVo(releases || [], today);
     // Seulement une arrivée observée (vffDepuis). Jamais vffVu, le premier jour où l'on a regardé : 1 151 films dits
     // « depuis le 2 déc. » alors qu'ils étaient là avant.
     const depuis = etat.vffDepuis;
+    // « En avance » : avant la sortie française et avant le jour où on l'attendait (la sortie numérique américaine).
+    const avance = avantLaFrance && (depuis || today) < dispoChezSoi(releases || [], langue, vod).date ? " · en avance" : "";
     if (depuis && depuis <= today && depuis >= addDays(today, -60)) return `Dispo en VFF depuis le ${shortDate(depuis)}${avance}`;
-    if (avance) return `Déjà dispo en VFF${avance}`;
+    if (avantLaFrance) return `Déjà dispo en VFF${avance}`;
   }
   const { date, vers } = dispoChezSoi(releases || [], langue, vod);
   const connuPasse = !!date && !vers && date <= today;
@@ -1859,6 +1872,7 @@ async function toMetas(env, ctx, results, kind, opts, today) {
   // VF déjà trouvée par une fiche (Allociné + YouTube) : un seul appel pour toute la page, pas pendant
   // la recherche (son budget d'appels est compté au plus juste).
   const vfIndex = opts.search ? {} : await (opts.vfIndex = opts.vfIndex || readVfIndex());
+  const editsIndex = opts.search ? {} : await (opts.editsIndex = opts.editsIndex || readEditsIndex());
   // VF des sources (« Dispo depuis peu », « Bientôt dispo », « Prochainement ») : un appel pour la page.
   const sources = opts.sources || (opts.lireSources && kind === "movie" ? await sourcesVf(env, ids) : new Map());
   const sansVfConnus = kind === "movie" ? await sansVfListe() : new Set();
@@ -1913,7 +1927,7 @@ async function toMetas(env, ctx, results, kind, opts, today) {
       released: shownDate ? `${shownDate}T00:00:00.000Z` : undefined,
       genres: (it.genre_ids || []).map((g) => GENRE_NAMES[g]).filter(Boolean).slice(0, 3),
       imdbRating: imdbRating(ids[i]),   // vraie note IMDb (rien si IMDb n'en a pas assez)
-      ...catalogTrailers(infos[i].trailers || [], vfIndex[`${kind}:${ids[i]}`]),
+      ...catalogTrailers(infos[i].trailers || [], vfIndex[`${kind}:${ids[i]}`], editsIndex[`${kind}:${ids[i]}`]),
       // Le jour de dispoChezSoi : annoncé (_digital) ou estimé (_guess), pour les rangées « Dispo depuis peu »,
       // « Bientôt dispo ».
       _digital: chezSoi.vers ? "" : chezSoi.date,
@@ -2387,20 +2401,22 @@ async function seriesRegardables(env, released, today, max, lire = lireVf) {
  * des 0 (aucun titre), pour qu'un titre écarté n'hérite jamais d'un N°. Une fiche TMDB pas lue : on ne sait pas
  * trier, la photo n'est pas enregistrée (worker/tendances.js la reprend quelques minutes plus tard).
  */
-const RANGS = 20;
+const RANGS = 20, RESERVE = 5;
 async function classerTendances(env, kind, results) {
   const today = parisToday();
   const released = results.filter((it) => { const date = it.release_date || it.first_air_date; return date && date <= today; });
-  let ids, vf, q, vfi;
+  let ids, vf, q, vfi, r = [];
   if (kind === "movie") {
     // Films : beaucoup sont encore au cinéma ou en VO (9 sur les 30 premiers gardés un jour d'octobre). Examinés par
     // lots de 20, dans l'ordre, jusqu'à en avoir 20 : chaque lot dans un appel de l'addon à lui-même (son budget de 50).
     ids = []; vf = {}; q = {}; vfi = {};
-    for (let i = 0; i < released.length && ids.length < RANGS; i += TRI_LOT) {
+    // RESERVE de plus : les remplaçants de la correction horaire (corrigerTendances), triés comme les autres.
+    for (let i = 0; i < released.length && ids.length < RANGS + RESERVE; i += TRI_LOT) {
       const lot = await trierLot(env, released.slice(i, i + TRI_LOT), today);
       if (!lot.complet) throw new Error("fiches TMDB pas toutes lues");
       ids.push(...lot.ids); Object.assign(vf, lot.vf); Object.assign(q, lot.q); Object.assign(vfi, lot.vfi || {});
     }
+    r = ids.slice(RANGS, RANGS + RESERVE);
     ids = ids.slice(0, RANGS);
   } else {
     // La VF : StreamFusion s'il est réglé (lireVfPhoto), sinon Torrentio.
@@ -2413,7 +2429,7 @@ async function classerTendances(env, kind, results) {
     ids = garde.picked.map((it) => it.id);
     ({ vf, q, vfi } = avisVf(garde));
   }
-  return { ids: [...ids, ...Array(RANGS - ids.length).fill(0)], vf, q, vfi };
+  return { ids: [...ids, ...Array(RANGS - ids.length).fill(0)], vf, q, vfi, r };
 }
 
 /**
@@ -2453,6 +2469,39 @@ async function trierIci(env, items, today) {
   // Tout le lot examiné (max = sa taille) : un film gardé ne passe jamais devant un film du lot pas encore lu.
   const garde = await filmsRegardables(env, items, today, items.length, lireVfPhoto);
   return { ids: garde.picked.map((it) => it.id), complet: [...garde.infos.values()].every((info) => info.lu), ...avisVf(garde) };
+}
+
+/**
+ * La photo du jour remise à jour (chaque heure, voir routeTendances) : un film dont l'avis VF gardé dit maintenant « pas de
+ * VF » (frais : avisFrais) quitte les N°, les suivants remontent et la réserve du matin (photo.r) comble la fin. La photo de 4 h l'avait pris pour de la VF, la VFQ d'un
+ * film encore au cinéma (You Can See Everything, N°10 le 9 décembre 2026, « AU CINÉMA » sur sa carte) : l'avis « VF » est
+ * gardé 7 jours, la photo une journée. Pas un film sur une plateforme qui le double (abonnementVf), ni sans avis gardé.
+ * Films seulement ; les séries gardent leur photo.
+ */
+async function corrigerTendances(env, kind, photo) {
+  if (kind !== "movie" || !env.LIENS || !Array.isArray(photo.ids)) return photo;
+  const reserve = Array.isArray(photo.r) ? photo.r.filter((id) => id > 0) : [];
+  const classes = photo.ids.slice(0, RANGS).filter((id) => id > 0);
+  const examines = [...classes, ...reserve];
+  if (!classes.length) return photo;
+  const infos = await Promise.all(examines.map((id) => extraInfo(env, "movie", id)));
+  const cles = infos.map((info) => (info && info.imdb ? "movie/" + info.imdb : null));
+  const gardes = await lireAvisGardes(env, cles.filter(Boolean));
+  const now = Date.now();
+  const retires = new Set(examines.filter((id, i) => {
+    const d = cles[i] && gardes.get(cles[i]);
+    return d && avisFrais(d, now) && d.avis.vf === false && !(infos[i] && infos[i].abonnementVf);
+  }));
+  if (!classes.some((id) => retires.has(id))) return photo;
+  // Les places libérées vont à la réserve (films triés le matin : sortis, en VF), jamais à la suite sans N° : elle n'a
+  // pas été triée, son premier titre peut ne pas être sorti (Avengers : Doomsday N°20 le 10 décembre 2026, « AU
+  // CINÉMA LE 16 DÉC. », après le retrait d'un film sans VF).
+  const gardesTete = photo.ids.slice(0, RANGS).filter((id) => id > 0 && !retires.has(id));
+  const tete = [...gardesTete, ...reserve.filter((id) => !retires.has(id))].slice(0, RANGS);
+  const pris = new Set(tete);
+  const suite = photo.ids.slice(RANGS).filter((id) => !pris.has(id));
+  // Toujours 20 places (voir classerTendances) : réserve épuisée, les trous sont des 0, jamais un titre non trié.
+  return { ...photo, ids: [...tete, ...Array(Math.max(0, RANGS - tete.length)).fill(0), ...suite] };
 }
 
 /** Les titres qui portent un N° sur la photo du jour (Map id → place), dans l'ordre. */
@@ -3049,14 +3098,37 @@ export const oublierBandesAnnonces = BA_VF.oublier;
 async function vfTrailer(kind, imdb) {
   const table = await BA_VF.lire();
   const x = table && table[`${kind}:${imdb}`];
-  return x && x.k ? { key: x.k, title: x.t, vost: x.l === "vost" } : { key: null };
+  return x && x.k ? { key: x.k, title: x.t, vost: x.l === "vost" || x.l === "fr", sansLangue: x.l === "fr" } : { key: null };
+}
+
+// Un « edit » (montage de fans qui donne envie de voir) par titre, trouvé la nuit par l'API YouTube officielle
+// (data/edits.json, scripts/build_edits.py) : ajouté à la fin des bandes-annonces, jamais devant (type « Clip » : Nuvio ne
+// lance et ne marque « officielle » que la première).
+const EDITS = donneesDuDepot("data/edits.json", "titres");
+export const oublierEdits = EDITS.oublier;
+async function editDe(kind, imdb) {
+  const table = await EDITS.lire();
+  const x = table && table[`${kind}:${imdb}`];
+  return x && x.k ? { key: x.k, title: x.t } : null;
+}
+/** Ceux du fichier pour les rangées : { "movie:tt…": { key, title } }. */
+async function readEditsIndex() {
+  const table = (await EDITS.lire()) || {};
+  const out = {};
+  for (const [cle, x] of Object.entries(table)) if (x && x.k) out[cle] = { key: x.k, title: x.t };
+  return out;
+}
+/** Les bandes-annonces avec l'edit du fichier à la fin (rien si la liste le contient déjà). */
+function withEdit(trailers, edit) {
+  if (!edit || !edit.key || trailers.some((t) => t.ytId === edit.key)) return trailers;
+  return [...trailers, { source: edit.key, ytId: edit.key, type: "Clip", name: `Edit · ${edit.title || ""}`.trim() }];
 }
 
 /** Celles du fichier pour les rangées (Nuvio y lance la bande-annonce sans ouvrir la fiche) : { "movie:tt…": { key, vost } }. */
 async function readVfIndex() {
   const table = (await BA_VF.lire()) || {};
   const out = {};
-  for (const [cle, x] of Object.entries(table)) if (x && x.k) out[cle] = { key: x.k, vost: x.l === "vost" };
+  for (const [cle, x] of Object.entries(table)) if (x && x.k) out[cle] = { key: x.k, vost: x.l === "vost" || x.l === "fr" };
   return out;
 }
 
@@ -3068,14 +3140,15 @@ async function readVfIndex() {
 function withFileTrailer(trailers, vf) {
   if (!vf || !vf.key) return trailers;
   if (vf.vost ? trailers.some((t) => t.lang === "fr") : trailers.some((t) => isVf(t.lang, t.name))) return trailers;
-  const name = vf.vost ? (/\bVOST/i.test(vf.title || "") ? vf.title : "VOSTFR") : vf.title;
+  // sansLangue (« fr » : l'annonce d'une chaîne officielle qui ne dit pas sa langue) : son titre tel quel, sans lui prêter « VOSTFR ».
+  const name = vf.vost && !vf.sansLangue ? (/\bVOST/i.test(vf.title || "") ? vf.title : "VOSTFR") : vf.title;
   const item = { source: vf.key, ytId: vf.key, type: "Trailer", ...(name ? { name } : {}), lang: "fr" };
   return [item, ...trailers];
 }
 
 /** Bandes-annonces d'un titre de rangée : celles de TMDB, avec celle de l'index à sa place (withFileTrailer). */
-function catalogTrailers(trailers, vf) {
-  const list = withFileTrailer(trailers, vf);
+function catalogTrailers(trailers, vf, edit = null) {
+  const list = withEdit(withFileTrailer(trailers, vf), edit);
   return list.length ? { trailers: list, trailerStreams: list.map((t) => ({ ytId: t.ytId })) } : {};
 }
 
@@ -3120,6 +3193,7 @@ async function meta(env, kind, id, cfg, today, ctx, opts = {}) {
   // Pas de VF sur TMDB : celle préparée la nuit (data/bandes-annonces-vf.json, une VF ou à défaut une VOSTFR), attendue
   // en fin de fiche.
   const vfJob = short === "fr" && imdb && !trailers.some((t) => isVf(t.lang, t.name)) ? vfTrailer(kind, imdb).catch(() => null) : null;
+  const editJob = short === "fr" && imdb ? editDe(kind, imdb).catch(() => null) : null;
   const keywords = ((movie ? brut.keywords && brut.keywords.keywords : brut.keywords && brut.keywords.results) || []).map((k) => k.name);
   // Lignes écrites par l'IA, lancées dès que possible, pendant que le reste de la fiche se construit :
   // « pour qui » n'a besoin que de la fiche TMDB ; la saison commandée part dès que les saisons sont recomptées, le
@@ -3329,16 +3403,16 @@ async function meta(env, kind, id, cfg, today, ctx, opts = {}) {
   const [recap, profile, renewal] = await Promise.all([ask(prev && aiRecap(env, ctx, prev.id, prev.prompt)), profileJob, renewalJob]);
   // Pas encore prêt, ou Gemini indisponible : la fiche n'est pas gardée, pour l'avoir plus tard.
   if ([recap, profile, renewal].some((r) => r === "attente" || (r && r.error))) m._partial = true;
-  if (renewal && renewal !== "attente" && renewal.status) extras[0] = renewalNote(renewal, follow.season);
+  if (renewal && renewal !== "attente" && renewal.status) extras[0] = renewalNote(renewal, follow.season, follow);
   if (profile && profile !== "attente") {
     if (profile.pourQui) extras.push(`🎯 ${profile.pourQui}`);
     if (profile.aSavoir) extras.push(`⚠️ À savoir : ${profile.aSavoir}`);
   }
   if (recap && recap !== "attente" && recap.recap) recapLine = `🔁 ${prev.label}, attention ça raconte la fin : ${recap.recap}`;
   m.description = [m.description, extras.filter(Boolean).join("\n"), recapLine].filter(Boolean).join("\n\n") || undefined;
-  if (vfJob) {
-    const vf = await vfJob;
-    const list = withFileTrailer(trailers, vf);
+  if (vfJob || editJob) {
+    const vf = vfJob ? await vfJob : null;
+    const list = withEdit(vfJob ? withFileTrailer(trailers, vf) : trailers, editJob ? await editJob : null);
     if (list !== trailers) {
       m.trailers = list;
       m.trailerStreams = list.map((t) => ({ ytId: t.ytId }));
@@ -3390,9 +3464,9 @@ function seriesFollow(d, today) {
   if (next) return null;
   const coming = (d.seasons || []).find((x) => x.season_number > lastSeason);
   if (coming) {
-    return say(coming.air_date && coming.air_date > today
-      ? dot(`🔜 Saison ${coming.season_number} : à partir du ${dateFr(coming.air_date, today)}`)
-      : `🔜 Saison ${coming.season_number} annoncée, pas encore de date.`);
+    if (coming.air_date && coming.air_date > today) return say(dot(`🔜 Saison ${coming.season_number} : à partir du ${dateFr(coming.air_date, today)}`));
+    // Annoncée sans date chez TMDB : la presse en a souvent une (« mars 2027 »), les actualités la donneront.
+    return { text: `🔜 Saison ${coming.season_number} annoncée, pas encore de date.`, unsure: true, announced: true, season: coming.season_number };
   }
   // TMDB ne sait pas si la saison suivante est commandée : les actualités trancheront (aiRenewal).
   return { text: `🔜 Pas encore terminée : aucune date pour la saison ${lastSeason + 1}.`, unsure: true, season: lastSeason + 1 };
@@ -3424,22 +3498,25 @@ async function wikiNews(wikidataId) {
   return [intro, ...news].join("\n").slice(0, 5000);
 }
 
-/** Saison suivante commandée ou non, d'après Wikipédia lu par Gemini (null sans article). */
+/** Saison suivante commandée ou non, et sa date, d'après une recherche Google et Wikipédia lus par Gemini. */
 async function renewalOf(env, ctx, d, season, today) {
   const news = await wikiNews(d.external_ids && d.external_ids.wikidata_id);
-  if (!news) return null;
   const last = d.last_episode_to_air;
   const prompt = [
     `Série : « ${d.name} » (titre original : ${d.original_name}, depuis ${(d.first_air_date || "").slice(0, 4)}).`,
-    `Dernière saison diffusée : saison ${season - 1}${last && last.air_date ? `, dernier épisode le ${last.air_date}` : ""}. Question : qu'en est-il de la saison ${season} ? Date du jour : ${today}.`,
-    `Extraits de Wikipédia :\n${news}`,
-  ].join("\n");
-  return aiRenewal(env, ctx, `tv-${d.id}-s${season}`, prompt);
+    `Dernière saison diffusée : saison ${season - 1}${last && last.air_date ? `, dernier épisode le ${last.air_date}` : ""}. Question : qu'en est-il de la saison ${season}, et quand sort-elle ? Date du jour : ${today}.`,
+    news ? `Extraits de Wikipédia :\n${news}` : "",
+  ].filter(Boolean).join("\n");
+  return aiRenewal(env, ctx, `tv-${d.id}-s${season}`, prompt, Boolean(news));
 }
 
-/** Ligne « suite » d'après les actualités : commandée, annulée, terminée ou en attente. */
-function renewalNote(r, season) {
+/**
+ * Ligne « suite » d'après les actualités : commandée, annulée, terminée ou en attente. Saison déjà
+ * annoncée chez TMDB (follow.announced) : on n'y ajoute que la date, sans jamais la dire « pas commandée ».
+ */
+function renewalNote(r, season, follow) {
   const more = r.detail ? ` : ${r.detail}` : "";
+  if (follow && follow.announced) return r.detail && r.status !== "ANNULEE" && r.status !== "TERMINEE" ? `🔜 Saison ${season} annoncée${more}.` : follow.text;
   if (r.status === "RENOUVELEE") return `🔜 Saison ${season} commandée${more}.`;
   if (r.status === "ANNULEE") return `❌ Série annulée : il n'y aura pas de saison ${season}.`;
   if (r.status === "TERMINEE") return "🏁 Série terminée : il n'y aura pas de suite.";
@@ -3971,7 +4048,7 @@ const app = {
     if (path === "/programmation.json") return json(programmationPublique(cfg), fixedId ? 60 : 86400);
     // La photo du jour des tendances, lue par le service d'affiches (worker/tendances.js).
     const tend = !cfgSeg && /^\/tendances\/([a-z]+)\.json$/.exec(path);
-    if (tend) return routeTendances(env, tend[1], HEADERS, classerTendances);
+    if (tend) return routeTendances(env, tend[1], HEADERS, classerTendances, corrigerTendances);
     // L'avis de StreamFusion pour un titre récent, demandé par le service d'affiches (voir routeStreamFusion).
     const sfDemande = !cfgSeg && /^\/sf\/(movie\/tt\d{1,10}|series\/tt\d{1,10}:\d{1,3}:1)\.json$/.exec(path);
     if (sfDemande) return routeStreamFusion(request, env, sfDemande[1]);
@@ -4018,8 +4095,8 @@ const app = {
       const follow = d && d.id ? seriesFollow(d, today) : null;
       if (!follow || !follow.unsure) return json({ tmdb: follow && follow.text }, 0);
       d.external_ids = await tmdb(env, `/tv/${dr[1]}/external_ids`);
-      const r = (await renewalOf(env, ctx, d, follow.season, today)) || { error: "pas d'article Wikipédia" };
-      return json({ wikipedia: await wikiNews(d.external_ids.wikidata_id), ...r, note: r.status ? renewalNote(r, follow.season) : follow.text }, 0);
+      const r = await renewalOf(env, ctx, d, follow.season, today);
+      return json({ wikipedia: await wikiNews(d.external_ids.wikidata_id), ...r, note: r.status ? renewalNote(r, follow.season, follow) : follow.text }, 0);
     }
     // Affiche maison des aperçus du site (et du Plan B Stremio), gardée un jour dans le cache. Le serveur des affiches
     // (RELAIS_URL ; AFFICHES_URL, un service lancé à côté pour essayer en local) la dessine avec tous les réglages de la

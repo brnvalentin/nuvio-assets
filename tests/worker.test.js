@@ -1,7 +1,7 @@
 import { test, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import worker, { oublierInfos, oublierBandesAnnonces, oublierAvis, ageFinal, oublierAgesCnc, oublierFillers, creditsScene, afficheDeFrance } from "../worker/index.js";
+import worker, { oublierInfos, oublierBandesAnnonces, oublierEdits, oublierAvis, ageFinal, oublierAgesCnc, oublierFillers, creditsScene, afficheDeFrance } from "../worker/index.js";
 import { fakeD1 } from "./support/d1.mjs";
 import { resetFails } from "../worker/hote.js";
 
@@ -339,6 +339,70 @@ test("bande_annonce_vostfr_du_fichier", async () => {
     const { metas } = await (await get(`/${seg({ x: [{ n: `Films ${id}`, t: 0 }] })}/catalog/movie/perso-0.json`)).json();
     assert.equal(metas[0].trailers[0].ytId, attendu[0]);
   }
+});
+
+// L'annonce d'une chaîne officielle qui ne dit pas sa langue (« l: "fr" », Be tv) : devant la VO de TMDB, derrière sa VOSTFR,
+// et son titre tel quel (on ne lui prête pas « VOSTFR » : c'est peut-être une VF).
+test("bande_annonce_sans_langue_du_fichier", async () => {
+  for (const [id, tmdbVideos, attendu] of [
+    [7404, [{ key: "vo_trailer1", iso_639_1: "en" }], ["betvfichier", "vo_trailer1"]],
+    [7405, [{ key: "vo_trailer1", iso_639_1: "en" }, { key: "vostf_tmdb1", iso_639_1: "fr", name: "Bande-annonce VOSTFR" }], ["vostf_tmdb1", "vo_trailer1"]],
+  ]) {
+    oublierBandesAnnonces();
+    oublierInfos();
+    const sortie = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+    globalThis.fetch = async (url) => {
+      const u = decodeURIComponent(String(url));
+      if (u.endsWith("/data/bandes-annonces-vf.json")) return Response.json({ titres: { [`movie:tt${id}`]: { k: "betvfichier", t: "FILM : SANG TROUBLE | dès le 23.03 sur Be tv", hd: true, l: "fr" } } });
+      if (u.includes(`/movie/${id}?`)) return Response.json({ id, imdb_id: `tt${id}`, title: "Film", release_date: sortie(400),
+        videos: { results: tmdbVideos.map((v) => ({ site: "YouTube", type: "Trailer", size: 1080, ...v })) }, "watch/providers": { results: {} } });
+      if (u.includes("/discover/movie")) return Response.json({ results: [{ id, title: "Film", release_date: sortie(400), original_language: "en" }], page: 1, total_pages: 1 });
+      return new Response("{}");
+    };
+    const m = (await (await get(`/meta/movie/tmdb:${id}.json`)).json()).meta;
+    assert.deepEqual(m.trailers.map((t) => t.ytId), attendu);
+    if (attendu[0] === "betvfichier") assert.equal(m.trailers[0].name, "FILM : SANG TROUBLE | dès le 23.03 sur Be tv");
+  }
+});
+
+// Un edit (data/edits.json) est ajouté À LA FIN des bandes-annonces, en « Clip » : jamais devant, jamais « officielle »
+// (Nuvio lance la première), sur la fiche comme dans les rangées.
+test("edit_a_la_fin_des_bandes_annonces", async () => {
+  oublierBandesAnnonces();
+  oublierEdits();
+  oublierInfos();
+  const id = 7406;
+  const sortie = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+  globalThis.fetch = async (url) => {
+    const u = decodeURIComponent(String(url));
+    if (u.endsWith("/data/edits.json")) return Response.json({ titres: { [`movie:tt${id}`]: { k: "editfichier1", t: "Film edit | slowed", v: 3000000, d: 50 } } });
+    if (u.includes(`/movie/${id}?`)) return Response.json({ id, imdb_id: `tt${id}`, title: "Film", release_date: sortie(400),
+      videos: { results: [{ site: "YouTube", type: "Trailer", key: "vftrailer001", iso_639_1: "fr", size: 1080, name: "Bande-annonce VF" }] }, "watch/providers": { results: {} } });
+    if (u.includes("/discover/movie")) return Response.json({ results: [{ id, title: "Film", release_date: sortie(400), original_language: "en" }], page: 1, total_pages: 1 });
+    return new Response("{}");
+  };
+  const m = (await (await get(`/meta/movie/tmdb:${id}.json`)).json()).meta;
+  assert.deepEqual(m.trailers.map((t) => t.ytId), ["vftrailer001", "editfichier1"]);
+  assert.deepEqual(m.trailers.map((t) => t.type), ["Trailer", "Clip"]);
+  assert.equal(m.trailers[0].official, true);
+  assert.ok(!m.trailers[1].official);
+  assert.equal(m.trailers[1].name, "Edit · Film edit | slowed");
+  const { metas } = await (await get(`/${seg({ x: [{ n: "Films", t: 0 }] })}/catalog/movie/perso-0.json`)).json();
+  assert.deepEqual(metas[0].trailers.map((t) => t.ytId), ["vftrailer001", "editfichier1"]);
+  assert.equal(metas[0].trailers[1].type, "Clip");
+  // Sans fichier d'edits : rien de changé
+  oublierEdits();
+  oublierInfos();
+  const id2 = 7407;
+  globalThis.fetch = async (url) => {
+    const u = decodeURIComponent(String(url));
+    if (u.includes(`/movie/${id2}?`)) return Response.json({ id: id2, imdb_id: `tt${id2}`, title: "Film", release_date: sortie(400),
+      videos: { results: [{ site: "YouTube", type: "Trailer", key: "vftrailer001", iso_639_1: "fr", size: 1080, name: "Bande-annonce VF" }] }, "watch/providers": { results: {} } });
+    if (u.includes("/discover/movie")) return Response.json({ results: [{ id: id2, title: "Film", release_date: sortie(400), original_language: "en" }], page: 1, total_pages: 1 });
+    return new Response("{}");
+  };
+  const sans = (await (await get(`/meta/movie/tmdb:${id2}.json`)).json()).meta;
+  assert.deepEqual(sans.trailers.map((t) => t.ytId), ["vftrailer001"]);
 });
 
 // ---------- audit de sécurité ----------
@@ -1908,16 +1972,17 @@ test("vfq_en_vue_levee_par_la_vff_prouvee_chez_lumio", async () => {
   assert.equal(durees.at(-1), 43200, "VF là : gardée 12 h");
   assert.ok(prouvee.lumio >= 1, "Lumio lu malgré la VFQ en vue");
   assert.doesNotMatch(prouvee.description, /VFQ/);
-  // En avance sur sa date française (salle en France + 4 mois), déjà là au premier avis : on ne sait pas depuis quand,
-  // aucune date (le premier jour où l'on a regardé n'est pas celui de l'arrivée).
-  assert.match(prouvee.description, /^📅 Déjà dispo en VFF · en avance\./);
+  // Avant sa date française (salle en France + 4 mois), déjà là au premier avis : on ne sait pas depuis quand,
+  // aucune date (le premier jour où l'on a regardé n'est pas celui de l'arrivée) ; sa sortie américaine est passée,
+  // pas « en avance ».
+  assert.match(prouvee.description, /^📅 Déjà dispo en VFF\./);
   const multi = await lancer("Resident.Evil.2026.MULTi.2160p.WEB.H265-SUPERFLU.mkv");
   assert.match(multi.description, /VFQ possible/);
   // Une fiche qui attend sa VF : gardée une heure seulement (sa VF peut arriver dans la journée).
   assert.equal(durees.at(-1), 3600);
 });
 
-// La VFF arrivée après la sortie (vffDepuis : en avance sur la date française, ou après la VO) : la fiche dit le jour, et
+// La VFF arrivée après la sortie (vffDepuis : avant la date française, ou après la VO) : la fiche dit le jour, et
 // « Dispo depuis peu » range le film à ce jour-là, en tête le jour même (Resident Evil : en VO le 3 novembre, en VFF le 11).
 test("vff_arrivee_en_tete_de_dispo_depuis_peu", async () => {
   const jour = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
@@ -1935,7 +2000,8 @@ test("vff_arrivee_en_tete_de_dispo_depuis_peu", async () => {
   };
   const metas = (await (await get("/catalog/movie/accueil-vod-semaine.json")).json()).metas;
   assert.deepEqual(metas.map((m) => m.name), ["Evil", "Autre"]);
-  assert.match(metas[0].description, /^📅 Dispo en VFF depuis le .+ · en avance\./);
+  assert.match(metas[0].description, /^📅 Dispo en VFF depuis le /);
+  assert.doesNotMatch(metas[0].description, /en avance/);
   assert.equal(metas[0]._vffDepuis, undefined, "champ interne retiré");
 });
 
