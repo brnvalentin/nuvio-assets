@@ -531,6 +531,8 @@ function episodeNote(ep, today) {
 async function noteSerie(env, d, imdb, wp, today) {
   const ep = episodeNote(episodeOf(d), today);
   const debut = d.first_air_date || "";
+  // Une vieille série n'est pas jugée sur Torrentio seul : il a très peu de fichiers français pour les séries (Super Wings,
+  // le 15 décembre 2026 : des dizaines de séries à tort « pas encore en VF »).
   if (!debut || debut > today || debut < addDays(today, -365) || vfSurPlateforme(wp, d.original_language)) return ep;
   const saison = (d.last_episode_to_air && d.last_episode_to_air.season_number) || d.number_of_seasons || 1;
   const lu = await sourcesSerie(env, imdb, saison);
@@ -945,7 +947,8 @@ async function sourcesVfSeries(env, series, lire = lireVf) {
   const cle = (x) => `series/${x.imdb}:${x.saison}:1`;
   const lus = await lire(env, liste.map(cle));
   const vus = await avecAvisPhoto(env, "series", new Map(liste.map((x) => [x.imdb, lus.get(cle(x))]).filter(([, x]) => x)), lire);
-  return lire === lireVf ? avecAvisDuJour(env, vus, liste.map((x) => [x.imdb, cle(x)])) : vus;
+  // Une vieille série (saison 1) : les sources seules, sans demander Lumio (plafond de demandes par jour).
+  return lire === lireVf ? avecAvisDuJour(env, vus, liste.filter((x) => !x.vieille).map((x) => [x.imdb, cle(x)])) : vus;
 }
 
 /**
@@ -1322,6 +1325,11 @@ async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
   });
   await garderAvis(env, neufs);
   for (const [cle, d] of neufs) avis.set(cle, sansFormat(d.avis));
+  // Devenus regardables aujourd'hui (VFQ ou VFF, vu arriver) : le serveur des affiches les redessine tout de suite
+  // (nouvelles.json), sans attendre la nuit (Paper Tiger, I Play Rocky, le 15 décembre 2026 : « Au cinéma » sur l'affiche,
+  // « Sortie en VFQ » dans l'Agenda).
+  const jourPris = parisToday();
+  await noterNouvellesVff(env, neufs.filter(([, d]) => d.avis.vf && d.avis.vfDepuis === jourPris).map(([c]) => c)).catch((e) => console.warn(`nouvelles VFF : ${e && e.message}`));
   // Pas relu (plafond, panne) : un avis « VF » d'un ancien format, encore dans ses 7 jours, plutôt que rien ; sans sa
   // VFF, prouvée par une règle plus lâche (L'Odyssée : un seul fichier d'une petite équipe) : le doute plutôt que l'erreur.
   // Un avis « VF » au format du jour (VFF prouvée ou non) : gardé bien au-delà (AVIS_VF_SECOURS_MS), une VF publiée ne
@@ -1586,7 +1594,11 @@ export async function tourneeVeille(env, lire) {
   const demain = `📅 Dispo le ${shortDate(addDays(parisToday(), 1))}`;
   const aujourdhui = parisToday(), hier = addDays(aujourdhui, -1);
   const sortiSansVf = (m) => /^📅 Aucune date/u.test(m.description || "") && [aujourdhui, hier].includes(String(m.released || "").slice(0, 10));
-  return tourneeBientot(env, lire, (m) => (m.description || "").startsWith(demain) || sortiSansVf(m), { budget: "veille", forcer: true });
+  // Le jour même, sources sans VF (« Dispo le 15 déc. · VF pas encore confirmée ») : relus toutes les heures aussi, la VFF
+  // arrive dans la journée (The Last Pickpocket in New York, le 15 décembre 2026 : VFF chez Lumio, StreamFusion et View,
+  // fiche encore « VF pas encore confirmée » faute de relecture).
+  const jourJ = (m) => (m.description || "").startsWith(`📅 Dispo le ${shortDate(aujourdhui)} · VF pas encore confirmée`);
+  return tourneeBientot(env, lire, (m) => (m.description || "").startsWith(demain) || sortiSansVf(m) || jourJ(m), { budget: "veille", forcer: true, etaler: true });
 }
 async function tourneeBientot(env, lire, garder, opts) {
   const films = [];
@@ -1609,7 +1621,10 @@ async function tourneeBientot(env, lire, garder, opts) {
   }
   const { avis, trace } = await avisDuJour(env, cles, opts.budget, opts);
   const vff = cles.filter((c) => avis.get(c) && avis.get(c).vff);
-  await noterNouvellesVff(env, vff).catch((e) => console.warn(`nouvelles VFF : ${e && e.message}`));
+  // Les « VFQ possible » regardables (VF sans VFF prouvée) : leur affiche publiée a pu être dessinée avant, « Au cinéma »
+  // (Paper Tiger, I Play Rocky, le 15 décembre 2026). Notés une fois (3 jours), redessinés par le serveur des affiches.
+  const vfq = cles.filter((c) => avis.get(c) && avis.get(c).vf && !avis.get(c).vff);
+  await noterNouvellesVff(env, [...vff, ...vfq]).catch((e) => console.warn(`nouvelles VFF : ${e && e.message}`));
   return { vus: uniques.length, relus: avis.size, vff, trace };
 }
 
@@ -2415,23 +2430,28 @@ async function filmsRegardables(env, released, today, max, lire = lireVf) {
 
 /**
  * Les séries déjà en VF chez soi parmi `released` (déjà diffusées, dans leur ordre), au plus `max` : { picked, infos }.
- * Même règle que leurs affiches (affiches/lib/statut.js) : seule une nouvelle série (première diffusion il y a moins
- * d'un an) est jugée, d'après les sources de sa dernière saison ; sans aucune VF (aucune source en VF, ou aucune source
- * du tout : Small Town Remedy, chinoise, diffusée depuis deux jours), elle est écartée, sauf sur une plateforme en
- * France qui la double. Sans identifiant IMDb, aussi (sansImdb). Une vieille série reste toujours (sa dernière saison
- * manque souvent de VF, pas la série) ; une série pas lue (fiche, sources) aussi.
+ * Même règle que leurs affiches (affiches/lib/statut.js) : toute série est jugée sur les sources du 1er épisode d'une
+ * saison (la dernière pour une nouvelle série, première diffusion il y a moins d'un an ; la 1re pour une vieille : sa
+ * dernière saison manque souvent de VF, One Piece, alors qu'une série jamais doublée, Signal, n'en a nulle part) ; sans
+ * aucune VF (aucune source en VF, ou aucune source du tout : Small Town Remedy, chinoise, diffusée depuis deux jours),
+ * elle est écartée, sauf sur une plateforme en France qui la double. Sans identifiant IMDb, aussi (sansImdb). Une série
+ * pas lue (fiche, sources) reste.
  */
 async function seriesRegardables(env, released, today, max, lire = lireVf) {
-  const nouvelle = (it) => (it.first_air_date || "") >= addDays(today, -365);
-  const aLire = released.slice(0, max + 8).filter(nouvelle).slice(0, MAX_CHECKED);
+  const aLire = released.slice(0, max + 8).slice(0, MAX_CHECKED);
   const budget = { cinemeta: CINEMETA_PAR_PAGE };
   const lues = await Promise.all(aLire.map((it) => extraInfo(env, "series", it.id, budget)));
   const infos = new Map(aLire.map((it, i) => [it.id, lues[i]]));
-  const sources = await sourcesVfSeries(env, lues.filter((x) => x.imdb && x.serie).map((x) => ({ imdb: x.imdb, saison: x.serie.lastSeason })), lire);
+  const sources = await sourcesVfSeries(env, lues.filter((x) => x.imdb && x.serie).map((x) => {
+    const vieille = x.serie.firstAir < addDays(today, -365);
+    return { imdb: x.imdb, saison: vieille ? 1 : x.serie.lastSeason, vieille };
+  }), lire);
   const picked = released.filter((it) => {
     const info = infos.get(it.id);
-    if (!nouvelle(it) || !info || !info.serie || info.serie.plateformeFr) return true;
+    if (!info || !info.serie || info.serie.plateformeFr) return true;
     if (sansImdb(info, it)) return false;
+    // Une vieille série reste : les sources de Torrentio seules ne prouvent pas l'absence de VF (sourcesVfSeries).
+    if (info.serie.firstAir < addDays(today, -365)) return true;
     const lu = sources.get(info.imdb);
     return !(lu && lu.vf === false);
   }).slice(0, max);

@@ -14,7 +14,7 @@ import { lireNoteImdb } from "../lib/notes.js";
 import { lireRang, secondesAvantBascule, ADDON_URL } from "../lib/tendances.js";
 import { qualityOf, avisDuJour, qualiteDeQ, avecAvisDoute, vffProuvee, vfDuFrancais } from "../lib/qualite.js";
 import { posterContent, contentKey } from "../lib/contenu.js";
-import { etatSortie, sourcesUtiles, dispoChezSoi, estimationDe, besoinEstimation, LIBELLES_FIN, seulementAuCinema } from "../lib/statut.js";
+import { etatSortie, sourcesUtiles, saisonVf, dispoChezSoi, estimationDe, besoinEstimation, LIBELLES_FIN, seulementAuCinema } from "../lib/statut.js";
 import { lireEstimations } from "../lib/estimations.js";
 import { lireSansVf } from "../lib/sans-vf.js";
 import { lireReglages, lireReglagesPaysage, ecrireReglages } from "../lib/lien-affiches.js";
@@ -158,7 +158,7 @@ function qualiteATemps(type, facts, fetchImpl, relais, cle, attente = ATTENTE_QU
   // Titre récent (film de moins d'un an déjà sorti, nouvelle série) : la VF vient aussi de StreamFusion.
   const jour = jourParis(), ilYaUnAn = new Date(Date.parse(jour) - 365 * 86400000).toISOString().slice(0, 10);
   const sf = avecStreamFusion && (type === "series" ? !!facts.firstAir && facts.firstAir <= jour && facts.firstAir >= ilYaUnAn : sourcesUtiles(facts, jour));
-  const lue = qualityOf(type, facts.imdbId, facts.lastSeason, fetchImpl, relais, cle, sf).then((quality) => ({ enRetard: false, quality }));
+  const lue = qualityOf(type, facts.imdbId, saisonVf(facts, jour), fetchImpl, relais, cle, sf).then((quality) => ({ enRetard: false, quality }));
   return Promise.race([lue, delai])
     .finally(() => clearTimeout(timer));
 }
@@ -256,13 +256,18 @@ export function makeHandler({ fetchImpl = fetch, env = process.env } = {}) {
         estimationManque = estimationManque || manque;
       }
       // Les sources (lues avec la qualité) disent si le titre est en VF : lues aussi sans le badge, pour un titre récent.
-      const lireSources = qualite || langue || (env.QUALITE !== "off" && sourcesUtiles(facts, aujourdhui));
+      // Une série, vieille ou non, est jugée sur ses sources (saisonVf).
+      const lireSources = qualite || langue || (env.QUALITE !== "off" && (sourcesUtiles(facts, aujourdhui) || (type === "series" && !!facts.firstAir && facts.firstAir <= aujourdhui)));
       // L'avis VF du jour de l'addon (le même que ses rangées et ses fiches), pour un titre récent : seulement sur le
       // serveur des affiches (AVIS_DU_JOUR=on, avec la clé du relais), pas sur Vercel ni la machine GitHub.
       const ilYaUnAn = new Date(Date.parse(aujourdhui) - 365 * 86400000).toISOString().slice(0, 10);
       const recent = env.QUALITE !== "off" && (type === "series" ? !!facts.firstAir && facts.firstAir <= aujourdhui && facts.firstAir >= ilYaUnAn : sourcesUtiles(facts, aujourdhui));
-      const videoAvis = env.AVIS_DU_JOUR === "on" && env.RELAIS_KEY && recent && facts.imdbId
-        ? (type === "series" ? `series/${facts.imdbId}:${facts.lastSeason || 1}:1` : `movie/${facts.imdbId}`) : null;
+      // Une vieille série (Super Wings, le 15 décembre 2026 : sa saison 1 en français pour la personne, mais seulement en
+      // anglais et en russe chez Torrentio) : l'avis de l'addon aussi, sur sa saison 1, mais seulement si Torrentio n'y
+      // voit pas de VF (pas d'appel de plus au débrideur pour toutes les autres).
+      const vieilleSerie = env.QUALITE !== "off" && type === "series" && !!facts.firstAir && facts.firstAir <= aujourdhui && facts.firstAir < ilYaUnAn;
+      const videoAvis = env.AVIS_DU_JOUR === "on" && env.RELAIS_KEY && (recent || vieilleSerie) && facts.imdbId
+        ? (type === "series" ? `series/${facts.imdbId}:${recent ? facts.lastSeason || 1 : 1}:1` : `movie/${facts.imdbId}`) : null;
       // Pas encore sorti avec la note cachée : les autres notes ne seraient pas dessinées non plus.
       const notesCachees = reglages.sortie.cacherNote && !etatSortie(facts, aujourdhui).sorti;
       const notesUtiles = autresNotes && !notesCachees;
@@ -283,6 +288,7 @@ export function makeHandler({ fetchImpl = fetch, env = process.env } = {}) {
       // « MULTi.VFQ » chez Torrentio, huit fichiers TRUEFRENCH, VFF ou VF2 chez Lumio.
       const avisLu = videoAvis ? chrono.mesure("avis", Promise.resolve(qualiteLue).then(({ quality: q }) => (q && q.vff
         ? { vf: true, sources: Math.max(1, q.sources || 0), qualite: q.vfq || null }
+        : vieilleSerie && q && q.vf ? null
         : avisDuJour(env.ADDON_URL || ADDON_URL, videoAvis, env.RELAIS_KEY, fetchImpl)))) : null;
       const lectures = Promise.all([
         noteImdb && facts.imdbId ? chrono.mesure("imdb", lireNoteImdb(facts.imdbId, fetchImpl, ATTENTE_NOTES_MS)) : { note: undefined, manque: false },
@@ -342,6 +348,11 @@ export function makeHandler({ fetchImpl = fetch, env = process.env } = {}) {
           : avisJour ? avecAvisVf(qualiteTorrentio, avisJour.vf, avisJour.vf ? qualiteDeQ(avisJour.qualite) : SANS_QUALITE)
             : avecAvisVf(qualiteTorrentio, photoLue.vf, photoLue.qualite);
       if (!(avisJour && avisJour.vff)) quality = avecAvisDoute(quality);
+      // Vieille série : Torrentio n'y voit pas de VF, mais il a très peu de fichiers français pour les séries (Super Wings,
+      // le 15 décembre 2026 : des dizaines de séries grisées à tort). Son silence ne prouve rien : seul un « non » de
+      // l'avis de l'addon (Lumio, StreamFusion) la grise. Sans avis (plafonds du jour atteints, panne, machine de secours),
+      // elle reste en couleur ; `aRevoir` la fait redessiner dans la journée quand l'avis sera là.
+      if (vieilleSerie && !(avisJour && avisJour.vf === false) && quality && quality.vf === false) quality = { ...quality, vf: true };
       // Film en français : une vraie sortie dans les sources suffit, sa VO est la VF (vfDuFrancais).
       if (type === "movie" && facts.originalLanguage === "fr" && qualiteTorrentio && qualiteTorrentio.sources > 0 && !qualiteTorrentio.etranger) quality = vfDuFrancais({ ...quality, ...(qualiteTorrentio.incruste ? { incruste: true } : {}) });
       // Film en français encore au cinéma : pas de VF ni de qualité, quoi que disent les sources (seulementAuCinema).
@@ -349,7 +360,7 @@ export function makeHandler({ fetchImpl = fetch, env = process.env } = {}) {
       // Récent sans VF d'après l'avis du jour : « revoir », le serveur la redessine quelques heures plus tard.
       // Aussi sans avis du tout (plafond du jour, addon muet) : l'avis peut arriver dans l'heure par les rangées (Raison et
       // Sentiments, le 27 novembre 2026 : « Au cinéma » sur l'affiche, « VFQ possible » sur la fiche, d'après Lumio).
-      const aRevoir = (!!avisJour && avisJour.vf === false) || (!!videoAvis && !avisJour);
+      const aRevoir = (!!avisJour && avisJour.vf === false) || (!!videoAvis && !avisJour && !(vieilleSerie && qualiteTorrentio && qualiteTorrentio.vf));
       const saga = sagaVoulue ? rangSaga(filmsSaga, facts.tmdbId, aujourdhui) : null;
       // Une donnée qui manque pour une panne passagère (fichier IMDb pas lu : note TMDB en attendant ; photo des
       // tendances illisible : pas de N° ; image sans texte pas vérifiée) : cache court, pour l'avoir ensuite.
