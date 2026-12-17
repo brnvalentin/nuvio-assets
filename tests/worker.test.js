@@ -1,7 +1,7 @@
 import { test, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import worker, { oublierInfos, oublierBandesAnnonces, oublierEdits, oublierAvis, ageFinal, oublierAgesCnc, oublierFillers, creditsScene, afficheDeFrance } from "../worker/index.js";
+import worker, { oublierInfos, oublierBandesAnnonces, oublierEdits, oublierAvis, ageFinal, oublierAgesCnc, oublierFillers, creditsScene, afficheDeFrance, trailersDispo } from "../worker/index.js";
 import { fakeD1 } from "./support/d1.mjs";
 import { resetFails } from "../worker/hote.js";
 
@@ -497,10 +497,14 @@ test("logo_versionne", async () => {
 // plus lu. La 3, passée en page 2 de TMDB entre deux lectures, n'apparaît qu'une fois.
 test("tendances_du_jour_dans_l_ordre_tmdb", async () => {
   const serie = (id) => ({ id, name: `Série ${id}`, first_air_date: "2020-01-01" });
+  // Sans photo, une série n'est montrée que si la VF est prouvée (ses sources) : fiche avec IMDb, avis VF.
   globalThis.fetch = async (url) => {
     const u = String(url);
     calls.push(u);
     if (u.includes("/trending/tv/day")) return new Response(JSON.stringify({ results: u.includes("page=1") ? [serie(3), serie(77), serie(1)] : [serie(1)], page: 1, total_pages: 2 }));
+    if (u.includes("/vf.json")) return new Response(JSON.stringify(Object.fromEntries((new URL(u).searchParams.get("v") || "").split(",").map((k) => [k, { vf: true, sources: 12 }]))));
+    const m = /\/tv\/(\d+)\?/.exec(u);
+    if (m) return new Response(JSON.stringify({ ...serie(Number(m[1])), original_language: "fr", external_ids: { imdb_id: "tt" + (Number(m[1]) + 9000) }, last_episode_to_air: { season_number: 1, episode_number: 1, air_date: "2020-02-01" }, "watch/providers": {} }));
     return new Response("{}");
   };
   const { metas } = await (await get("/catalog/series/accueil-tendances-series.json")).json();
@@ -517,7 +521,7 @@ test("tendances_du_jour_dans_l_ordre_de_la_photo", async () => {
     globalThis.fetch = async (url) => {
       const u = String(url);
       calls.push(u);
-      if (u === `${AFFICHES_URL}/tendances/series.json?v=9`) return new Response(JSON.stringify({ ids: [1, 3, 9] }));
+      if (u === `${AFFICHES_URL}/tendances/series.json?v=10`) return new Response(JSON.stringify({ ids: [1, 3, 9] }));
       if (u.includes("/trending/tv/day")) return new Response(JSON.stringify({ results: u.includes("page=1") ? [serie(3), serie(77), serie(1)] : [], page: 1, total_pages: 1 }));
       return new Response("{}");
     };
@@ -535,7 +539,7 @@ test("tendances_du_jour_reprennent_les_numeros_de_la_photo", async () => {
   globalThis.fetch = async (url) => {
     const u = String(url);
     calls.push(u);
-    if (u === `${AFFICHES_URL}/tendances/movie.json?v=10`) return new Response(JSON.stringify({ ids: [1, 3, ...Array(18).fill(0), 2] }));
+    if (u === `${AFFICHES_URL}/tendances/movie.json?v=11`) return new Response(JSON.stringify({ ids: [1, 3, ...Array(18).fill(0), 2] }));
     if (u.includes("/trending/movie/day")) {
       return new Response(JSON.stringify({ results: u.includes("page=1") ? [3, 2].map((id) => ({ id, title: `Film ${id}`, original_language: "en", release_date: jour(-60) })) : [], page: 1, total_pages: 1 }));
     }
@@ -1438,6 +1442,7 @@ test("rangee_anime_saisons_de_cinemeta", async () => {
     const u = String(url);
     calls.push(u);
     if (u.includes("/trending/tv/day")) return new Response(JSON.stringify({ results: [{ id: 95479, name: "Jujutsu Kaisen", first_air_date: "2020-10-03" }], page: 1, total_pages: 1 }));
+    if (u.includes("/vf.json")) return new Response(JSON.stringify(Object.fromEntries((new URL(u).searchParams.get("v") || "").split(",").map((k) => [k, { vf: true, sources: 12 }]))));
     if (/\/tv\/95479\?/.test(u)) return new Response(JSON.stringify({ id: 95479, name: "Jujutsu Kaisen", status: "Returning Series", genres: [{ id: 16 }],
       external_ids: { imdb_id: "tt12343534" }, seasons: [{ season_number: 1, episode_count: 59, air_date: "2020-10-03" }],
       last_episode_to_air: { season_number: 1, episode_number: 59, air_date: jour(-2) }, next_episode_to_air: null }));
@@ -1541,7 +1546,7 @@ test("tendances_filtrees_gardent_le_classement", async () => {
   globalThis.fetch = async (url) => {
     const u = String(url);
     calls.push(u);
-    if (u === `${AFFICHES_URL}/tendances/series.json?v=9`) return new Response(JSON.stringify({ ids: [4, 2, 3, 1] }));
+    if (u === `${AFFICHES_URL}/tendances/series.json?v=10`) return new Response(JSON.stringify({ ids: [4, 2, 3, 1] }));
     if (u.includes("/trending/tv/day")) return new Response(JSON.stringify({ results: u.includes("page=1") ? liste : [], page: 1, total_pages: 1 }));
     return new Response("{}");
   };
@@ -2167,4 +2172,21 @@ test("jour_j_la_vf_arrive_le_film_passe_dans_dispo_depuis_peu", async () => {
   const semaine = (await (await get("/catalog/movie/accueil-vod-semaine.json")).json()).metas;
   assert.equal(semaine[0].name, "Aujourd'hui");
   assert.equal(semaine[0].description.split("\n")[0], `📅 Dispo depuis le ${court(jourParis(0))}`);
+});
+
+// Une bande-annonce TMDB que YouTube ne sert plus (oEmbed en 404) n'est pas proposée : la suivante prend sa place.
+test("trailersDispo_ecarte_la_video_supprimee_sur_youtube", async () => {
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("9MSRQD8hJ3s")) return new Response("Not Found", { status: 404 });
+    if (u.includes("ERREUR")) throw new Error("réseau coupé");
+    return new Response("{}", { status: 200 });
+  };
+  const videos = [
+    { site: "YouTube", type: "Trailer", iso_639_1: "fr", name: "Bande annonce VF (supprimée)", key: "9MSRQD8hJ3s", size: 1080 },
+    { site: "YouTube", type: "Trailer", iso_639_1: "en", name: "Official Trailer", key: "iXA7BmrBBxs", size: 1080 },
+    { site: "YouTube", type: "Trailer", iso_639_1: "en", name: "Teaser qui ne répond pas", key: "ERREUR00000", size: 720 },
+  ];
+  const ids = (await trailersDispo(videos, 4)).map((t) => t.ytId);
+  assert.deepEqual(ids, ["iXA7BmrBBxs", "ERREUR00000"]);
 });
