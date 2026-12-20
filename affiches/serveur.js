@@ -32,12 +32,14 @@ import { makeNote } from "./api/note.js";
 import { creerNotesDisque } from "./lib/notes-disque.js";
 import { creerVues } from "./lib/vues.js";
 import { oublierAvisDuJour } from "./lib/qualite.js";
-import { ADDON_URL } from "./lib/tendances.js";
+import { ADDON_URL, resetMemo as resetTendances } from "./lib/tendances.js";
+import { tmdbGet } from "./lib/tmdb.js";
 import { creerCloudflare, dessinerStatique, dessinerTout, publierEtEnregistrer, lireEtat, empreinte, contenuListe, lireListe, ADRESSE, cheminValable, PREFIXE } from "./lib/statiques.js";
 import { definirSecours } from "./lib/qualite.js";
 import { lireReglages, ecrireReglages } from "./lib/lien-affiches.js";
 import { secondesAvantBascule } from "./lib/tendances.js";
 import { creerGuide } from "./lib/guide-tv.js";
+import { makeTuileListe } from "./lib/tuile-liste.js";
 
 // Aperçus gardés en mémoire (les mêmes pour tous les visiteurs du site : les rangées du hall, la galerie) ; ~100 Ko chacun.
 const APERCUS_MAX = 400;
@@ -85,6 +87,7 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
   const notesDisque = creerNotesDisque({ chemin: env.NOTES_DISQUE || join(homedir(), "notes-mdblist.json"), horloge });
   // Les affiches demandées, comptées à côté de la liste en ligne (lib/vues.js).
   const vues = creerVues({ chemin: env.VUES_DISQUE || join(dirname(env.LISTE_DISQUE || join(homedir(), "x")), "vues-affiches.json"), horloge });
+  const tuileListe = makeTuileListe({ fetchImpl, horloge });
   const relais = { tendances: makeTendances({ env: envService, fetchImpl }), notes: makeNotes({ env: envService, fetchImpl, garde: notesDisque }), vf: makeVf({ env: envService, fetchImpl }),
     qualite: makeQualite({ env: envService, fetchImpl }), anilist: makeAnilist({ env: envService, fetchImpl }),
     note: makeNote({ env: envService, fetchImpl, horloge }) };
@@ -267,6 +270,8 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
       passage({ tout: url.searchParams.get("tout") === "1" });
       return new Response(null, { status: 202 });
     }
+    // La tuile d'une liste MDBList rangée dans une collection, demandée par l'addon (worker : route /couverture).
+    if (p === "/tuile-liste.jpg") return tuileListe(url);
     if (p === "/guide/index.json") return guideReponse(guideTv.index());
     const gm = /^\/guide\/([^/]{1,120})\.json$/.exec(p);
     if (gm) {
@@ -391,9 +396,64 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
     return n;
   }
 
+  /**
+   * Les titres du top 20 Tendances dont le N° a changé dans la journée (corrigerTendances de l'addon, chaque heure) :
+   * toutes leurs affiches en ligne redessinées tout de suite, publiées au passage suivant, sans attendre la nuit.
+   */
+  const dernierTop = { movie: null, series: null };
+  const imdbDeTmdb = new Map();
+  async function tendancesBougees({ tout = false } = {}) {
+    if (!enLigne.connu) return 0;
+    const base = env.ADDON_URL || ADDON_URL;
+    let n = 0;
+    for (const type of ["movie", "series"]) {
+      let ids = [];
+      try {
+        const r = await fetchImpl(`${base}/tendances/${type}.json`, { signal: AbortSignal.timeout(10000) });
+        ids = r.ok ? (((await r.json()) || {}).ids || []).slice(0, 20) : [];
+      } catch { continue; }
+      if (!ids.length) continue;
+      const actuel = new Map(ids.map((id, i) => [id, i + 1]));
+      let bouges;
+      if (!dernierTop[type]) {
+        dernierTop[type] = actuel;
+        if (!tout) continue;
+        bouges = ids;
+      } else {
+        bouges = [];
+        for (const [id, rang] of actuel) if (dernierTop[type].get(id) !== rang) bouges.push(id);
+        for (const [id] of dernierTop[type]) if (!actuel.has(id)) bouges.push(id);
+        dernierTop[type] = actuel;
+      }
+      if (!bouges.length) continue;
+      resetTendances();
+      for (const tmdbId of bouges) {
+        const cleCache = `${type}:${tmdbId}`;
+        let imdb = imdbDeTmdb.get(cleCache);
+        if (imdb === undefined) {
+          try {
+            const ext = await tmdbGet(envService, type === "movie" ? `/movie/${tmdbId}/external_ids` : `/tv/${tmdbId}/external_ids`, {}, fetchImpl);
+            imdb = ext && /^tt\d{1,10}$/.test(ext.imdb_id || "") ? ext.imdb_id : null;
+          } catch { imdb = null; }
+          if (imdb) imdbDeTmdb.set(cleCache, imdb);
+        }
+        if (!imdb) continue;
+        const fin = `/${type}/poster/${imdb}.jpg`, finPaysage = `/${type}/landscape/${imdb}.jpg`;
+        for (const chemin of [...enLigne.connu.keys()].filter((c) => c.endsWith(fin) || c.endsWith(finPaysage))) {
+          const r = await dessinerStatique(afficheDesPassages, BASE, chemin).catch(() => ({}));
+          if (!r.jpg) continue;
+          enAttente.set(chemin, { jpg: r.jpg, hash: empreinte(r.jpg), retard: r.retard });
+          etat.dessinees++; n++;
+        }
+      }
+    }
+    if (n) console.log(`tendances bougées : ${n} affiches redessinées`);
+    return n;
+  }
+
   const minuteries = [];
   return {
-    serveur, route, passage, etat, enAttente, enLigne, nouvellesVff, guide: guideTv,
+    serveur, route, passage, etat, enAttente, enLigne, nouvellesVff, tendancesBougees, guide: guideTv,
     demarrer() {
       serveur.listen(PORT, "127.0.0.1", () => console.log(`affiches sur ${BASE}`));
       guideTv.demarrer();
@@ -407,7 +467,10 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
           .catch((e) => console.error(`liaison du Worker : ${e.message}`));
       }
       // Un passage tout de suite (sans attendre 3 minutes) : la première publication remet les fichiers à leur place.
-      preparer().then(() => cf.signaler("serveur")).then(() => passage()).catch((e) => console.error(`base : ${e.message}`));
+      preparer().then(() => cf.signaler("serveur")).then(() => passage())
+        .then(() => tendancesBougees({ tout: true }))
+        .then((n) => { if (n) return passage(); })
+        .catch((e) => console.error(`base : ${e.message}`));
       // Toutes les 5 minutes (la machine GitHub attend 15 minutes sans signe) : chaque signe est une écriture en base.
       minuteries.push(setInterval(() => cf.signaler("serveur").catch(() => {}), 5 * 60000));
       // Toutes les 3 minutes ce qui attend, et la file un tour sur cinq. Une fois par jour après 4 h 17 UTC (la photo des
@@ -424,11 +487,15 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
           // Avant de tout redessiner : combien de ces affiches ont été demandées cette semaine.
           if (enLigne.connu) console.log(`vues : ${JSON.stringify(vues.bilan(enLigne.connu))}`);
           await passage({ tout: true });
+          dernierTop.movie = null; dernierTop.series = null;
         }
         // La file ne se remplit que si le serveur n'a pas répondu au Worker : un tour sur cinq suffit (15 minutes). Les
-        // films passés en VFF dans la journée aussi (nouvellesVff).
+        // films passés en VFF et les N° de tendances décalés dans la journée aussi.
         else {
-          if (tour % 5 === 0 && !occupe) await nouvellesVff().catch((e) => console.warn(`nouvelles VFF : ${e.message}`));
+          if (tour % 5 === 0 && !occupe) {
+            await nouvellesVff().catch((e) => console.warn(`nouvelles VFF : ${e.message}`));
+            await tendancesBougees().catch((e) => console.warn(`tendances bougées : ${e.message}`));
+          }
           if (enAttente.size || tour % 5 === 0) await passage();
         }
       }, 3 * 60000));
