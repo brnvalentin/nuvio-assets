@@ -3,7 +3,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { premiereVff, vffFranche } from "../worker/trackers.js";
-import worker, { tourneeTrackers, oublierAvis } from "../worker/index.js";
+import worker, { tourneeTrackers, oublierAvis, demanderTrackers } from "../worker/index.js";
 import { fakeD1 } from "./support/d1.mjs";
 
 const H = 3600000;
@@ -137,11 +137,11 @@ test("sans VFF : un film attendu est relu après 2 h, un autre après un jour", 
   assert.equal(avis(), null);
 });
 
-test("12 films au plus par passage, les attendus d'abord", async () => {
+test("10 films au plus par passage, les attendus d'abord", async () => {
   fichiers = [];
   rangees.semaine = Array.from({ length: 19 }, (_, i) => ({ id: `tt${100 + i}`, released: `${jour(-30)}T00:00:00.000Z` }));
   await tournee();
-  assert.equal(recherches(), 12);
+  assert.equal(recherches(), 10);
   assert.ok(appels.find((u) => u.includes("/api/streams/")).includes("tmdbId=900"));
 });
 
@@ -152,7 +152,7 @@ test("aucun tracker n'a répondu : pas noté, relu au passage suivant", async ()
   assert.equal(recherches(), 2);
 });
 
-test("réveil toutes les heures au quart, seulement avec les secrets", async () => {
+test("réveil toutes les 5 minutes, seulement avec les secrets", async () => {
   const reveil = async (minute, e) => {
     const demandes = [], attentes = [];
     await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.UTC(2026, 11, 8, 10, minute) },
@@ -162,7 +162,7 @@ test("réveil toutes les heures au quart, seulement avec les secrets", async () 
     return demandes;
   };
   assert.deepEqual(await reveil(15, env), ["?trackers=1"]);
-  assert.deepEqual(await reveil(20, env), []);
+  assert.deepEqual(await reveil(20, env), ["?trackers=1"]);
   assert.deepEqual(await reveil(15, { TMDB_API_KEY: "tmdb" }), []);
 });
 
@@ -176,4 +176,18 @@ test("connexion refusée : une erreur dite, rien d'écrit", async () => {
   globalThis.fetch = async () => new Response("{}", { status: 401 });
   assert.equal((await tournee()).erreur, "connexion 401");
   assert.equal(env.LIENS.ecritures.length, 0);
+});
+
+test("film demandé par sa fiche, hors des rangées (La Nirvana, sans VF chez Torrentio, quota de Lumio dépensé) : relu sur les trackers", async () => {
+  rangees = { bientot: [], semaine: [] };
+  await demanderTrackers(env, [["tt900", jour(-120)]]);
+  await demanderTrackers(env, [["tt900", ""], ["pas-un-id", ""]]);
+  assert.equal(env.LIENS.demandes.size, 1);
+  assert.equal(env.LIENS.demandes.get("movie/tt900").jour, jour(-120));
+  const r = await tournee();
+  assert.deepEqual(r.vff, ["movie/tt900"]);
+  assert.equal(avis().vf, true);
+  // une demande de plus de 60 jours : plus relue
+  env.LIENS.demandes.get("movie/tt900").t = Date.now() - 61 * 86400000;
+  assert.equal((await tournee(Date.now() + 48 * H)).vus, 0);
 });

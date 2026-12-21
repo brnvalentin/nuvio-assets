@@ -72,7 +72,7 @@ import { routeCpu } from "./cpu.js";
 import { routeReserve, nettoyerReserve } from "./reserve.js";
 import { looksDescriptive, aiTitles, aiMiss, resolveTitles, aiRecap, aiProfile, aiProfiles, aiRenewal, aiEnv, AI_WAIT_MS } from "./ai.js";
 
-const VERSION = "5.72.0";
+const VERSION = "5.72.3";
 // Format des réponses gardées dans le cache Cloudflare (pages de rangées, fiches) : à augmenter seulement quand
 // ce qu'elles contiennent change (champ ajouté, règle d'affichage…). Avec VERSION dans les clés, chaque mise à jour
 // vidait tous les caches d'un coup : pic d'appels TMDB et Gemini. Les réponses de Gemini ont leurs propres clés (ai.js).
@@ -932,6 +932,9 @@ async function sourcesVf(env, imdbs, lire = lireVf) {
     if (((gardes.get("movie/" + imdb) || {}).avis || {}).franche) avecJour.set(imdb, { ...avecJour.get(imdb), franche: true });
   }
   await arriveesVff(env, avecJour);
+  // sans VF dans les sources (rangées, catalogues, fiche) : à vérifier sur les trackers (demanderTrackers), sans attendre
+  const sansVfVus = ids.filter((i) => avecJour.has(i) && !avecJour.get(i).vf).map((i) => [i, ""]);
+  if (sansVfVus.length) demanderTrackers(env, sansVfVus).catch((e) => console.warn(`demande trackers : ${e && e.message}`));
   return avecJour;
 }
 
@@ -1702,13 +1705,35 @@ export async function nouvellesVff(env) {
  * sortants par requête). Trouvée et franche (vffFranche), elle n'est plus redemandée ; pas encore franche, le film
  * reste relu au même rythme. Le jour est gardé (table vff_trackers), et remis dans les avis si un autre l'a effacé. Rend { vus, relus, vff : [clés] }.
  */
-const TRACKERS_MAX = 12, TRACKERS_AVANT = 5, TRACKERS_APRES = 7, TRACKERS_PAUSE_MS = 1500;
+const TRACKERS_MAX = 10, TRACKERS_AVANT = 5, TRACKERS_APRES = 7, TRACKERS_PAUSE_MS = 1500;
 // un peu moins que 2 h et qu'un jour : le réveil ne tombe pas à la seconde près
 const TRACKERS_PROCHE_MS = 110 * 60000, TRACKERS_LOIN_MS = 23 * 3600000;
 let trackersPrets = null;
 const preparerTrackers = (env) => (trackersPrets = trackersPrets || env.LIENS.prepare(
   "CREATE TABLE IF NOT EXISTS vff_trackers (cle TEXT PRIMARY KEY, jour TEXT, t INTEGER NOT NULL)").run()
+  .then(() => env.LIENS.prepare("CREATE TABLE IF NOT EXISTS vff_demandes (cle TEXT PRIMARY KEY, jour TEXT, t INTEGER NOT NULL)").run())
   .catch((e) => { trackersPrets = null; throw e; }));
+
+/**
+ * Les films récents que l'addon montre sans VF, où que ce soit (fiche, rangées, catalogues : sources en VO, ou rien,
+ * plus d'avis de Lumio quand son quota est dépensé) : notés dans vff_demandes, la tournée les relit sur les trackers
+ * pendant TRACKERS_DEMANDE_JOURS, même hors des rangées (La Nirvana, le 20 décembre 2026 : neuf fichiers « FRENCH » chez
+ * Lumio, rien chez Torrentio, « Aucune date »). Notés aussi par le serveur Oracle, qui sert les fiches sans avoir le
+ * compte des trackers : la base est commune, la tournée (Cloudflare) fait les recherches. Un film encore montré sans VF
+ * est renoté au plus une fois par semaine (sa demande ne vieillit pas tant qu'on le voit). films : [[imdb, jour]].
+ */
+const TRACKERS_DEMANDE_JOURS = 60, TRACKERS_RENOTE_MS = 7 * 86400000;
+const demandes = new Map();
+export async function demanderTrackers(env, films, now = Date.now()) {
+  if (!env.LIENS) return;
+  const neufs = (films || []).filter(([imdb]) => /^tt\d{1,10}$/.test(imdb || "") && !(now - (demandes.get(imdb) || 0) < TRACKERS_RENOTE_MS));
+  if (!neufs.length) return;
+  for (const [imdb] of neufs) demandes.set(imdb, now);
+  if (demandes.size > 20000) demandes.clear();
+  await preparerTrackers(env);
+  const sql = "INSERT INTO vff_demandes (cle, jour, t) VALUES (?1, ?2, ?3) ON CONFLICT(cle) DO UPDATE SET t = ?3, jour = CASE WHEN ?2 = '' THEN vff_demandes.jour ELSE ?2 END";
+  await env.LIENS.batch(neufs.map(([imdb, jour]) => env.LIENS.prepare(sql).bind(`movie/${imdb}`, String(jour || "").slice(0, 10), now)));
+}
 export async function tourneeTrackers(env, lire, { now = Date.now(), pause = TRACKERS_PAUSE_MS } = {}) {
   const rien = { vus: 0, relus: 0, vff: [] };
   if (!env.LIENS || !trackersRegles(env)) return rien;
@@ -1723,8 +1748,15 @@ export async function tourneeTrackers(env, lire, { now = Date.now(), pause = TRA
       if (metas.length < 20) break;
     }
   }
-  if (!films.size) return rien;
   await preparerTrackers(env);
+  // les films demandés par les fiches (demanderTrackers), même absents des rangées
+  const { results: demandés } = await env.LIENS.prepare("SELECT cle, jour FROM vff_demandes WHERE t >= ?1")
+    .bind(now - TRACKERS_DEMANDE_JOURS * 86400000).all();
+  for (const r of demandés || []) {
+    const imdb = String(r.cle || "").slice(6);
+    if (/^tt\d{1,10}$/.test(imdb) && !films.has(r.cle)) films.set(r.cle, { cle: r.cle, imdb, jour: r.jour || "" });
+  }
+  if (!films.size) return rien;
   const cles = [...films.keys()];
   const { results } = await env.LIENS.prepare(`SELECT cle, jour, t FROM vff_trackers WHERE cle IN (${cles.map((_, i) => `?${i + 1}`).join(", ")})`).bind(...cles).all();
   const notes = new Map((results || []).map((r) => [r.cle, r]));
@@ -1783,7 +1815,7 @@ export async function tourneeTrackers(env, lire, { now = Date.now(), pause = TRA
 }
 
 /** Pour les tests : oublie les plafonds atteints et la table des avis déjà préparée. */
-export const oublierAvis = () => { plafondsAtteints.clear(); avisPret = null; budgetPret = null; joursPrets = null; nouvellesPret = null; trackersPrets = null; };
+export const oublierAvis = () => { plafondsAtteints.clear(); avisPret = null; budgetPret = null; joursPrets = null; nouvellesPret = null; trackersPrets = null; demandes.clear(); };
 
 async function lireVf(env, cles) {
   try {
@@ -3268,6 +3300,7 @@ export const oublierBandesAnnonces = BA_VF.oublier;
 async function vfTrailer(kind, imdb) {
   const table = await BA_VF.lire();
   const x = table && table[`${kind}:${imdb}`];
+  if (x && x.k && x.l === "vo") return { key: x.k, title: x.t, vo: true };
   return x && x.k ? { key: x.k, title: x.t, vost: x.l === "vost" || x.l === "fr", sansLangue: x.l === "fr" } : { key: null };
 }
 
@@ -3298,7 +3331,9 @@ function withEdit(trailers, edit) {
 async function readVfIndex() {
   const table = (await BA_VF.lire()) || {};
   const out = {};
-  for (const [cle, x] of Object.entries(table)) if (x && x.k) out[cle] = { key: x.k, vost: x.l === "vost" || x.l === "fr" };
+  for (const [cle, x] of Object.entries(table)) {
+    if (x && x.k) out[cle] = x.l === "vo" ? { key: x.k, title: x.t, vo: true } : { key: x.k, vost: x.l === "vost" || x.l === "fr" };
+  }
   return out;
 }
 
@@ -3309,6 +3344,8 @@ async function readVfIndex() {
  */
 function withFileTrailer(trailers, vf) {
   if (!vf || !vf.key) return trailers;
+  // La VO du fichier (ni VF ni VOSTFR sur YouTube) : seulement quand TMDB n'a aucune bande-annonce, sans langue française.
+  if (vf.vo) return trailers.length ? trailers : [{ source: vf.key, ytId: vf.key, type: "Trailer", ...(vf.title ? { name: vf.title } : {}) }];
   if (vf.vost ? trailers.some((t) => t.lang === "fr") : trailers.some((t) => isVf(t.lang, t.name))) return trailers;
   // sansLangue (« fr » : l'annonce d'une chaîne officielle qui ne dit pas sa langue) : son titre tel quel, sans lui prêter « VOSTFR ».
   const name = vf.vost && !vf.sansLangue ? (/\bVOST/i.test(vf.title || "") ? vf.title : "VOSTFR") : vf.title;
@@ -3421,6 +3458,11 @@ async function meta(env, kind, id, cfg, today, ctx, opts = {}) {
   const etat = lu ? { vf: lu.vf, vo: sansVf(lu), vfq: !!lu.vfqPossible, vffLe: lu.vffLe, vffVers: !!lu.vffVers, vff: !!(lu.vf && lu.vff && !abonnementVf(wp, d.original_language, d.keywords)), vffDepuis: lu.vffDepuis, vfDepuis: lu.vfDepuis, torDepuis: lu.torDepuis, vffVu: lu.vffVu, incruste: !!(lu.vf && lu.incruste) } : { vf: movie && vfSurPlateforme(wp, d.original_language, d.keywords), surPlateforme: plateformeFrance(wp) };
   const note = (await sansVfListe()).has(imdb) ? "Sans VF"
     : movie ? releaseNote(releases, d.original_language, today, etat, vod) : await noteSerie(env, d, imdb, wp, today);
+  // sans VF d'après les sources : relu sur les trackers à la prochaine tournée (demanderTrackers)
+  if (recent && etat.vo && !etat.vf) {
+    const demande = demanderTrackers(env, [[imdb, date]]).catch((e) => console.warn(`demande trackers : ${e && e.message}`));
+    if (ctx && ctx.waitUntil) ctx.waitUntil(demande);
+  }
   // La même date que l'affiche et les rangées : la sortie numérique américaine (dispoChezSoi), ou son estimation.
   const dispo = movie ? dispoChezSoi(releases, d.original_language, vod).date : "";
   const shownDate = dispo && dispo > today ? dispo : date;
@@ -3951,10 +3993,12 @@ async function trailer(env, kind, id) {
   const d = await tmdb(env, `/${kind === "series" ? "tv" : "movie"}/${tmdbId}`, { append_to_response: "external_ids" });
   const imdb = (d.imdb_id || (d.external_ids && d.external_ids.imdb_id)) || null;
   const vf = imdb ? await vfTrailer(kind, imdb).catch(() => null) : null;
-  if (vf && vf.key && !vf.vost) return { key: vf.key, lang: "fr" };
+  const vfFichier = vf && vf.key && !vf.vo ? vf : null;
+  if (vfFichier && !vfFichier.vost) return { key: vfFichier.key, lang: "fr" };
   if (fr) return { key: fr.key, lang: fr.iso_639_1, vost: true };
-  if (vf && vf.key) return { key: vf.key, lang: "fr", vost: true };
+  if (vfFichier) return { key: vfFichier.key, lang: "fr", vost: true };
   const v = pick(await tmdb(env, path, {}, "en-US"));
+  if (!v && vf && vf.key && vf.vo) return { key: vf.key, lang: null };
   return { key: v ? v.key : null, lang: v ? v.iso_639_1 : null };
 }
 
@@ -4180,8 +4224,9 @@ export default {
       if (t.getUTCMinutes() < 5 && TOURNEES_JOUR_UTC.includes(t.getUTCHours())) lancerTourneeVfq(env, ctx);
       // Toutes les heures, à la demie : les films qui sortent demain (tourneeVeille).
       if (t.getUTCMinutes() >= 30 && t.getUTCMinutes() < 35) lancerTourneeVfq(env, ctx, true);
-      // Toutes les heures, au quart : la date d'arrivée de la VFF sur les trackers (tourneeTrackers).
-      if (t.getUTCMinutes() >= 15 && t.getUTCMinutes() < 20 && trackersRegles(env)) lancerTournee(env, ctx, "/vfq/tournee?trackers=1");
+      // Toutes les 5 minutes, doucement (TRACKERS_MAX films, une pause entre deux) : la VFF lue sur les trackers
+      // (tourneeTrackers), pour les rangées et pour tout film récent montré sans VF (vff_demandes).
+      if (trackersRegles(env)) lancerTournee(env, ctx, "/vfq/tournee?trackers=1");
       return;
     }
     // Une demande à soi-même par photo (liaison SELF : chacune son budget de 50 appels sortants), sinon ici.

@@ -43,6 +43,8 @@ import { makeTuileListe } from "./lib/tuile-liste.js";
 
 // Aperçus gardés en mémoire (les mêmes pour tous les visiteurs du site : les rangées du hall, la galerie) ; ~100 Ko chacun.
 const APERCUS_MAX = 400;
+// Attente la plus longue d'un dessin de fond derrière ceux qu'une appli attend (voir aSonTour).
+const PRIORITE_MAX_MS = 30000;
 
 /**
  * Le service des passages du serveur (la nuit, la file) : sans le plafond du disjoncteur, qui protège l'adresse
@@ -144,7 +146,10 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
 
   const CORS_AFFICHE = { "Access-Control-Allow-Origin": "*" };
   // Gardée peu de temps dans Nuvio : la version publiée (avec le badge, si Torrentio était en retard) la remplace.
-  const jpgDuServeur = (jpg, retard) => new Response(jpg, { headers: { ...CORS_AFFICHE, "Content-Type": "image/jpeg", "Cache-Control": `public, max-age=${retard ? 120 : 600}` } });
+  // Une affiche déjà vue s'affiche tout de suite (SWR), même passé son délai : l'appareil la redemande ensuite en fond
+  // et prend la nouvelle (VF arrivée, saison) au passage suivant. Chrome, la télé et Android le font ; Safari revalide.
+  const GARDE_VUE = ", stale-while-revalidate=604800";
+  const jpgDuServeur = (jpg, retard) => new Response(jpg, { headers: { ...CORS_AFFICHE, "Content-Type": "image/jpeg", "Cache-Control": retard ? "public, max-age=120" : `public, max-age=600${GARDE_VUE}` } });
   async function dessinerPourNuvio(chemin) {
     let p = enCours.get(chemin);
     if (!p) {
@@ -190,7 +195,7 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
   const renvoiAuFichier = (p) => new Response(null, { status: 302, headers: { ...CORS_AFFICHE, Location: `${statiques}${PREFIXE}${p}`, "Cache-Control": "public, max-age=300" } });
   async function servirEnLigne(p, hash, connue) {
     const etag = `"${hash}"`, tetes = { ...CORS_AFFICHE, "Content-Type": "image/jpeg" };
-    const entieres = { ...tetes, "Cache-Control": "public, max-age=3600", ETag: etag };
+    const entieres = { ...tetes, "Cache-Control": `public, max-age=3600${GARDE_VUE}`, ETag: etag };
     if (String(connue || "").includes(etag)) return new Response(null, { status: 304, headers: entieres });
     const jpg = gardees.get(hash);
     if (jpg) {
@@ -312,6 +317,13 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
   };
   // Tables et index : au démarrage, et redemandés au passage suivant tant que la base les refuse (bloquée pour la journée).
   const preparer = () => (prete ? Promise.resolve() : cf.preparer().then(() => { prete = true; }));
+  // Les dessins de fond (passages) laissent passer ceux qu'une appli attend : sans ça, une grille d'affiches neuves
+  // tombait sur 4 dessins de fond et le processeur saturé faisait échouer des affiches (le 2026-12-20). Attente bornée :
+  // le fond n'est jamais arrêté pour de bon.
+  async function aSonTour() {
+    const fin = Date.now() + PRIORITE_MAX_MS;
+    while (enCours.size > 0 && Date.now() < fin) await new Promise((ok) => setTimeout(ok, 250));
+  }
   async function passage({ tout = false } = {}) {
     if (!cf || occupe) return;
     occupe = true;
@@ -322,7 +334,7 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
       enLigne.connu = parChemin;
       for (const [c, x] of plusTard) if (x.apres <= horloge() && !aFaire.has(c)) { aFaire.set(c, x.essais); plusTard.delete(c); }
       for (const c of enAttente.keys()) aFaire.delete(c);
-      const fait = await dessinerTout([...aFaire], (c) => dessinerStatique(afficheDesPassages, BASE, c), parChemin, { enMemeTemps: Number(env.EN_MEME_TEMPS) || 4 });
+      const fait = await dessinerTout([...aFaire], (c) => aSonTour().then(() => dessinerStatique(afficheDesPassages, BASE, c)), parChemin, { enMemeTemps: Number(env.EN_MEME_TEMPS) || 4 });
       const pris = [...enAttente];
       for (const [chemin, x] of pris) {
         const avant = parChemin.get(chemin);
