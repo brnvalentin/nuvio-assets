@@ -31,6 +31,7 @@ import { makeAnilist } from "./api/anilist.js";
 import { makeNote } from "./api/note.js";
 import { creerNotesDisque } from "./lib/notes-disque.js";
 import { creerVues } from "./lib/vues.js";
+import { creerReserveDisque } from "./lib/reserve-disque.js";
 import { oublierAvisDuJour } from "./lib/qualite.js";
 import { ADDON_URL, resetMemo as resetTendances } from "./lib/tendances.js";
 import { tmdbGet } from "./lib/tmdb.js";
@@ -45,6 +46,25 @@ import { makeTuileListe } from "./lib/tuile-liste.js";
 const APERCUS_MAX = 400;
 // Attente la plus longue d'un dessin de fond derrière ceux qu'une appli attend (voir aSonTour).
 const PRIORITE_MAX_MS = 30000;
+/**
+ * Dessins à la demande des applis sans page web (Nuvio) menés en même temps, au plus : le reste attend son tour. Une
+ * page web (Kalyo, le site) n'attend pas. Un dessin attend surtout TMDB (0,7 s en tout pour ~0,15 s de calcul) : 24
+ * suffisent aux minutes les plus chargées (818 dessins le 2026-12-21 à 19 h 08 UTC) et retiennent une rafale
+ * (300 d'un coup à 19 h 23 : 268 délais dépassés, TMDB en 429).
+ */
+const DESSINS_EN_MEME_TEMPS = 24;
+// Au-delà de cette attente, un dessin pas commencé répond 503 (l'appli le redemande plus tard) au lieu de traîner.
+const TOUR_MAX_MS = 20000;
+// Affiches de Kalyo à préparer derrière les autres styles (prevoirKalyo), au plus.
+const PREVUS_MAX = 10000, PREVOIR_PAUSE_MS = 600;
+
+/**
+ * Demande venue d'une page web (Kalyo, le site) : elle porte l'adresse de sa page, ou au moins « Sec-Fetch-Dest », que
+ * tout navigateur ajoute (Kalyo tait son adresse : Referrer-Policy no-referrer). Les applis natives n'envoient ni l'un ni l'autre.
+ */
+export function demandeDePage(headers = {}) {
+  return !!headers["sec-fetch-dest"] || /^https?:\/\//i.test(headers.referer || headers.origin || "");
+}
 
 /**
  * Le service des passages du serveur (la nuit, la file) : sans le plafond du disjoncteur, qui protège l'adresse
@@ -89,6 +109,17 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
   const notesDisque = creerNotesDisque({ chemin: env.NOTES_DISQUE || join(homedir(), "notes-mdblist.json"), horloge });
   // Les affiches demandées, comptées à côté de la liste en ligne (lib/vues.js).
   const vues = creerVues({ chemin: env.VUES_DISQUE || join(dirname(env.LISTE_DISQUE || join(homedir(), "x")), "vues-affiches.json"), horloge });
+  // Les affiches dessinées, gardées sur le disque (lib/reserve-disque.js) : seulement où le serveur a son dossier.
+  const dossierDessins = env.DESSINS_DISQUE || (env.LISTE_DISQUE ? join(dirname(env.LISTE_DISQUE), "dessins") : null);
+  const surDisque = creerReserveDisque({ dossier: dossierDessins, horloge });
+  const dessinerEtGarder = async (service, chemin) => {
+    const r = await dessinerStatique(service, BASE, chemin, fetchImpl);
+    if (r.jpg) {
+      surDisque.garder(chemin, r, secondesAvantBascule(horloge()));
+      prevoirKalyo(chemin);
+    }
+    return r;
+  };
   const tuileListe = makeTuileListe({ fetchImpl, horloge });
   const relais = { tendances: makeTendances({ env: envService, fetchImpl }), notes: makeNotes({ env: envService, fetchImpl, garde: notesDisque }), vf: makeVf({ env: envService, fetchImpl }),
     qualite: makeQualite({ env: envService, fetchImpl }), anilist: makeAnilist({ env: envService, fetchImpl }),
@@ -142,7 +173,7 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
 
   // Affiches dessinées pour le Worker, en attente de publication (chemin → { jpg, hash }).
   const enAttente = new Map(), enCours = new Map();
-  const etat = { depuis: new Date(horloge()).toISOString(), dessinees: 0, publiees: 0, dernierePublication: null, erreur: null, liaisonsPosees: false };
+  const etat = { depuis: new Date(horloge()).toISOString(), dessinees: 0, relues: 0, prevues: 0, publiees: 0, dernierePublication: null, erreur: null, liaisonsPosees: false };
 
   const CORS_AFFICHE = { "Access-Control-Allow-Origin": "*" };
   // Gardée peu de temps dans Nuvio : la version publiée (avec le badge, si Torrentio était en retard) la remplace.
@@ -150,16 +181,46 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
   // et prend la nouvelle (VF arrivée, saison) au passage suivant. Chrome, la télé et Android le font ; Safari revalide.
   const GARDE_VUE = ", stale-while-revalidate=604800";
   const jpgDuServeur = (jpg, retard) => new Response(jpg, { headers: { ...CORS_AFFICHE, "Content-Type": "image/jpeg", "Cache-Control": retard ? "public, max-age=120" : `public, max-age=600${GARDE_VUE}` } });
-  async function dessinerPourNuvio(chemin) {
+  // File des dessins à la demande : les pages web passent devant (voir DESSINS_EN_MEME_TEMPS).
+  const tours = { actifs: 0, file: [] };
+  const libererTour = () => {
+    tours.actifs--;
+    while (tours.file.length && tours.actifs < DESSINS_EN_MEME_TEMPS) {
+      const t = tours.file.shift();
+      if (t.parti) continue;
+      t.parti = true; tours.actifs++; t.ok(true);
+    }
+  };
+  function attendreTour(page) {
+    const t = { parti: false, page, ok: () => undefined };
+    if (page) { t.parti = true; t.attente = Promise.resolve(true); return t; }
+    if (tours.actifs < DESSINS_EN_MEME_TEMPS) { t.parti = true; tours.actifs++; t.attente = Promise.resolve(true); return t; }
+    t.attente = new Promise((ok) => {
+      t.ok = ok;
+      tours.file.push(t);
+      const m = setTimeout(() => { if (!t.parti) { t.parti = true; ok(false); } }, TOUR_MAX_MS);
+      m.unref?.();
+    });
+    return t;
+  }
+  async function dessinerPourNuvio(chemin, page = false) {
     let p = enCours.get(chemin);
+    // déjà dans la file pour une appli : une page qui le demande aussi le fait partir tout de suite, hors du compte
+    if (p && page && p.tour && !p.tour.parti) { p.tour.parti = true; p.tour.page = true; p.tour.ok(true); }
     if (!p) {
-      p = dessinerStatique(afficheDuWorker, BASE, chemin).then((r) => {
+      const tour = attendreTour(page);
+      p = tour.attente.then((go) => {
+        if (!go) return { statut: 503 };
+        const compte = !tour.page;
+        return dessinerEtGarder(afficheDuWorker, chemin).finally(() => { if (compte) libererTour(); });
+      }).then((r) => {
         if (r.jpg) {
           etat.dessinees++;
           enAttente.set(chemin, { jpg: r.jpg, hash: empreinte(r.jpg), retard: r.retard });
         }
         return r;
       }).finally(() => { enCours.delete(chemin); });
+      p.tour = tour;
       enCours.set(chemin, p);
     }
     const r = await p;
@@ -228,7 +289,7 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
       let chemin;
       try { chemin = decodeURIComponent(st[1]); } catch { return new Response(null, { status: 404 }); }
       vues.noter(chemin);
-      return dessinerPourNuvio(chemin);
+      return dessinerPourNuvio(chemin, demandeDePage(req.headers));
     }
     // Une affiche de Nuvio, renvoyée ici par le Worker (parServeur) : en ligne (ou liste pas encore lue), renvoyée à son
     // fichier statique ; en attente de publication, servie d'ici ; sinon dessinée ici.
@@ -242,7 +303,14 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
       if (!enLigne.connu) return renvoiAuFichier(p);   // liste pas encore lue : on ne sait pas
       const x = enLigne.connu.get(chemin);
       if (x) return servirEnLigne(p, x.hash, req.headers["if-none-match"]);
-      return dessinerPourNuvio(chemin);
+      const d = await surDisque.lire(chemin);
+      if (d) {
+        etat.relues++;
+        // Encore montrable mais à revoir (la VF a pu arriver) : montrée, et redessinée derrière.
+        if (!d.fraiche) dessinerPourNuvio(chemin).catch(() => {});
+        return jpgDuServeur(d.jpg, !d.fraiche);
+      }
+      return dessinerPourNuvio(chemin, demandeDePage(req.headers));
     }
     const a = /^\/(movie|series)\/(poster|landscape)\/([^/]+)\.jpg$/.exec(p);
     if (a) {
@@ -293,8 +361,11 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
     let r;
     try { r = await route(req); } catch (e) { console.error(`${req.url} : ${e && e.message}`); r = new Response(null, { status: 500 }); }
     const entetes = Object.fromEntries([...r.headers].filter(([k]) => !["content-encoding", "content-length", "transfer-encoding"].includes(k)));
+    // La taille est annoncée : une image coupée en route se reconnaît (elle est redemandée au lieu de rester à moitié).
+    const corps = Buffer.from(await r.arrayBuffer());
+    if (corps.length) entetes["content-length"] = corps.length;
     res.writeHead(r.status, entetes);
-    res.end(Buffer.from(await r.arrayBuffer()));
+    res.end(corps);
   });
 
   /** Publie ce qui attend, et prend la file (tout : redessine aussi tout ce qui est en ligne). */
@@ -320,9 +391,9 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
   // Les dessins de fond (passages) laissent passer ceux qu'une appli attend : sans ça, une grille d'affiches neuves
   // tombait sur 4 dessins de fond et le processeur saturé faisait échouer des affiches (le 2026-12-20). Attente bornée :
   // le fond n'est jamais arrêté pour de bon.
-  async function aSonTour() {
+  async function aSonTour(seuil = 0) {
     const fin = Date.now() + PRIORITE_MAX_MS;
-    while (enCours.size > 0 && Date.now() < fin) await new Promise((ok) => setTimeout(ok, 250));
+    while (enCours.size > seuil && Date.now() < fin) await new Promise((ok) => setTimeout(ok, 250));
   }
   async function passage({ tout = false } = {}) {
     if (!cf || occupe) return;
@@ -334,7 +405,7 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
       enLigne.connu = parChemin;
       for (const [c, x] of plusTard) if (x.apres <= horloge() && !aFaire.has(c)) { aFaire.set(c, x.essais); plusTard.delete(c); }
       for (const c of enAttente.keys()) aFaire.delete(c);
-      const fait = await dessinerTout([...aFaire], (c) => aSonTour().then(() => dessinerStatique(afficheDesPassages, BASE, c)), parChemin, { enMemeTemps: Number(env.EN_MEME_TEMPS) || 4 });
+      const fait = await dessinerTout([...aFaire], (c) => aSonTour().then(() => dessinerEtGarder(afficheDesPassages, c)), parChemin, { enMemeTemps: Number(env.EN_MEME_TEMPS) || 4 });
       const pris = [...enAttente];
       for (const [chemin, x] of pris) {
         const avant = parChemin.get(chemin);
@@ -396,9 +467,10 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
       if (!m || faitesVff.has(`${cle}@${t}`)) continue;
       faitesVff.add(`${cle}@${t}`);
       oublierAvisDuJour(cle);
+      await surDisque.oublier("movie", m[1]);
       const fin = `/movie/poster/${m[1]}.jpg`, finPaysage = `/movie/landscape/${m[1]}.jpg`;
       for (const chemin of [...enLigne.connu.keys()].filter((c) => c.endsWith(fin) || c.endsWith(finPaysage))) {
-        const r = await dessinerStatique(afficheDesPassages, BASE, chemin).catch(() => ({}));
+        const r = await dessinerEtGarder(afficheDesPassages, chemin).catch(() => ({}));
         if (!r.jpg) continue;
         enAttente.set(chemin, { jpg: r.jpg, hash: empreinte(r.jpg), retard: r.retard });
         etat.dessinees++; n++;
@@ -449,10 +521,12 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
           } catch { imdb = null; }
           if (imdb) imdbDeTmdb.set(cleCache, imdb);
         }
+        await surDisque.oublier(type, `tmdb:${tmdbId}`);
         if (!imdb) continue;
+        await surDisque.oublier(type, imdb);
         const fin = `/${type}/poster/${imdb}.jpg`, finPaysage = `/${type}/landscape/${imdb}.jpg`;
         for (const chemin of [...enLigne.connu.keys()].filter((c) => c.endsWith(fin) || c.endsWith(finPaysage))) {
-          const r = await dessinerStatique(afficheDesPassages, BASE, chemin).catch(() => ({}));
+          const r = await dessinerEtGarder(afficheDesPassages, chemin).catch(() => ({}));
           if (!r.jpg) continue;
           enAttente.set(chemin, { jpg: r.jpg, hash: empreinte(r.jpg), retard: r.retard });
           etat.dessinees++; n++;
@@ -463,14 +537,74 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
     return n;
   }
 
+  /**
+   * Un titre dessiné dans un autre style : ses deux affiches de Kalyo aussi, juste derrière, tant que TMDB et la qualité
+   * de ses sources sont en mémoire (aucun appel de plus, sauf les images). Le 21 décembre 2026, 84 % des résultats de 30
+   * recherches étaient des titres vus dans la semaine, mais 15 % seulement avaient leur affiche de Kalyo.
+   * Les derniers d'abord ; oubliés après 50 minutes (TMDB est gardé une heure), ils reviendront au prochain dessin.
+   */
+  const aPrevoir = [], prevus = new Set();
+  let prevoyants = 0;
+  function prevoirKalyo(chemin) {
+    const m = surDisque.actif && !chemin.startsWith("/signature/") && /\/(movie|series)\/(?:poster|landscape)\/([^/]+\.jpg)$/.exec(chemin);
+    if (!m) return;
+    for (const forme of ["landscape", "poster"]) {
+      const c = `/signature/${m[1]}/${forme}/${m[2]}`;
+      if (prevus.has(c)) continue;
+      prevus.add(c);
+      aPrevoir.push({ c, t: horloge() });
+    }
+    while (aPrevoir.length > PREVUS_MAX) prevus.delete(aPrevoir.shift().c);
+    if (!prevoyants) { prevoyants = 1; prevoir().finally(() => { prevoyants = 0; }); }
+  }
+  async function prevoir() {
+    while (aPrevoir.length) {
+      const { c, t } = aPrevoir.pop();
+      try {
+        if (horloge() - t > 50 * 60000 || (enLigne.connu && enLigne.connu.has(c)) || (await surDisque.lire(c))?.fraiche) continue;
+        // Une à la fois, avec une pause : deux de suite sans pause prenaient un cœur entier (le 21 décembre 2026).
+        await new Promise((ok) => setTimeout(ok, PREVOIR_PAUSE_MS).unref());
+        await aSonTour(1);
+        if ((await dessinerEtGarder(afficheDesPassages, c)).jpg) etat.prevues++;
+      } catch (e) { console.warn(`${c} : ${e.message}`); } finally { prevus.delete(c); }
+    }
+  }
+
+  /**
+   * Après la nuit et après un redémarrage : les affiches au style de Kalyo vues ces 30 derniers jours, redessinées si leur copie est périmée.
+   * Deux à la fois, derrière ce qu'une appli attend. Les autres titres : prevoirKalyo.
+   */
+  async function preparerKalyo({ max = 3000 } = {}) {
+    if (!surDisque.actif) return 0;
+    const liste = vues.chemins("/signature/").slice(0, max);
+    let i = 0, n = 0;
+    await Promise.all([0, 1].map(async () => {
+      while (i < liste.length) {
+        const chemin = liste[i++];
+        if ((enLigne.connu && enLigne.connu.has(chemin)) || (await surDisque.lire(chemin))?.fraiche) continue;
+        await aSonTour();
+        const r = await dessinerEtGarder(afficheDesPassages, chemin).catch(() => ({}));
+        if (r.jpg) n++;
+      }
+    }));
+    console.log(`Kalyo : ${n} affiches préparées sur ${liste.length}`);
+    return n;
+  }
+  const ranger = () => surDisque.nettoyer().then((b) => { if (b) { etat.reserve = b; console.log(`réserve sur le disque : ${b.affiches} affiches, ${b.mo} Mo`); } });
+
   const minuteries = [];
   return {
-    serveur, route, passage, etat, enAttente, enLigne, nouvellesVff, tendancesBougees, guide: guideTv,
+    serveur, route, passage, etat, enAttente, enLigne, nouvellesVff, tendancesBougees, preparerKalyo, surDisque, guide: guideTv,
     demarrer() {
       serveur.listen(PORT, "127.0.0.1", () => console.log(`affiches sur ${BASE}`));
+      // Redémarrage (mise à jour) : les affiches en route finissent de partir, au plus 3 s, au lieu d'être coupées au milieu.
+      process.once("SIGTERM", () => { serveur.close(() => process.exit(0)); setTimeout(() => process.exit(0), 3000).unref(); });
       guideTv.demarrer();
       minuteries.push(setInterval(() => notesDisque.sauver(), 5 * 60000));
       minuteries.push(setInterval(() => vues.sauver(), 5 * 60000));
+      ranger();
+      minuteries.push(setInterval(ranger, 3 * 3600000));
+      setTimeout(() => preparerKalyo().catch((e) => console.warn(`Kalyo : ${e.message}`)), 3 * 60000).unref();
       if (!cf) { console.warn("pas de publication : CLOUDFLARE_API_TOKEN ou D1_AFFICHES manquant"); return; }
       // Son adresse et la clé pour le Worker, dès le démarrage : sans lire la base (elle peut être bloquée pour la journée).
       if (env.SERVEUR_URL && env.RELAIS_KEY) {
@@ -500,6 +634,7 @@ export function creerServeur({ env = process.env, fetchImpl = fetch, horloge = D
           if (enLigne.connu) console.log(`vues : ${JSON.stringify(vues.bilan(enLigne.connu))}`);
           await passage({ tout: true });
           dernierTop.movie = null; dernierTop.series = null;
+          preparerKalyo().catch((e) => console.warn(`Kalyo : ${e.message}`));
         }
         // La file ne se remplit que si le serveur n'a pas répondu au Worker : un tour sur cinq suffit (15 minutes). Les
         // films passés en VFF et les N° de tendances décalés dans la journée aussi.

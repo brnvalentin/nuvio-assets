@@ -12,9 +12,9 @@
 import { titleFacts } from "../lib/tmdb.js";
 import { lireNoteImdb } from "../lib/notes.js";
 import { lireRang, secondesAvantBascule, ADDON_URL } from "../lib/tendances.js";
-import { qualityOf, avisDuJour, qualiteDeQ, avecAvisDoute, vffProuvee, vfDuFrancais } from "../lib/qualite.js";
+import { qualityOf, avisDuJour, qualiteDeQ, avecAvisDoute, vffProuvee, vfDuFrancais, preparerQualite } from "../lib/qualite.js";
 import { posterContent, contentKey } from "../lib/contenu.js";
-import { etatSortie, sourcesUtiles, saisonVf, dispoChezSoi, estimationDe, besoinEstimation, LIBELLES_FIN, seulementAuCinema } from "../lib/statut.js";
+import { etatSortie, sourcesUtiles, saisonVf, dispoChezSoi, estimationDe, besoinEstimation, LIBELLES_FIN, seulementAuCinema, serieFinie } from "../lib/statut.js";
 import { lireEstimations } from "../lib/estimations.js";
 import { lireSansVf } from "../lib/sans-vf.js";
 import { lireReglages, lireReglagesPaysage, ecrireReglages } from "../lib/lien-affiches.js";
@@ -29,6 +29,7 @@ import { jourParis, secondesAvantMinuitParis, secondesAvantJourParis } from "../
 import { disjoncteurDe } from "../lib/disjoncteur.js";
 import { creerBudget } from "../lib/budget.js";
 import { creerReserve } from "../lib/reserve.js";
+import { affichesFanart } from "../lib/fanart.js";
 
 // CDN : 7 jours, comme l'appli, puis redessinée en arrière-plan (limite de calcul gratuite : 4 h par mois). Une
 // affiche sans statut ni N° ne change qu'avec sa note (fichier IMDb de la semaine) ou son badge 4K : quelques jours
@@ -137,7 +138,7 @@ function fetchImages(fetchImpl) {
   const vues = new Map();
   return (url, opts) => {
     const u = String(url);
-    if (!u.startsWith("https://image.tmdb.org/")) return fetchImpl(url, opts);
+    if (!/^https:\/\/(?:image\.tmdb\.org|assets\.fanart\.tv)\//.test(u)) return fetchImpl(url, opts);
     if (!vues.has(u)) {
       vues.set(u, fetchImpl(u, { signal: AbortSignal.timeout(3000) })
         .then(async (r) => ({ status: r.status, type: r.headers.get("Content-Type"), corps: r.ok ? await r.arrayBuffer() : null })));
@@ -229,6 +230,7 @@ export function makeHandler({ fetchImpl = fetch, env = process.env } = {}) {
       if (type === "movie") lireEstimations(fetchImpl, 0).catch(() => {});
       const relais = new URL(request.url).origin;
       if (tendance) lireRang(env, type, 0, fetchImpl, relais).catch(() => {});
+      if (type === "movie" && id.startsWith("tt") && qualite) preparerQualite(id, fetchImpl, env.QUALITE_RELAIS || relais, env.RELAIS_KEY);
       let facts = await chrono.mesure("tmdb", titleFacts(env, { type, id, imdb }, fetchImpl, { plateforme: reglages.plateforme.on, vo: reglages.titre.on && reglages.titre.langue === "vo", credits: reglages.titre.on && reglages.infos.ligne2 === "realisateur" }));
       if (!facts) return absent();
       // Film en salle aux États-Unis sans date numérique : son estimation d'après son distributeur américain, la même
@@ -322,8 +324,14 @@ export function makeHandler({ fetchImpl = fetch, env = process.env } = {}) {
         const { chemin, incertain } = await chrono.mesure("sans-texte", choisirSansTexte(liste, fetchImpl));
         facts = { ...facts, [cle]: chemin };
         imageIncertaine = incertain;
-        // Aucune affiche sans texte propre : le fond sans texte recadré en portrait (lib/contenu.js), vérifié de même.
+        // Aucune affiche sans texte propre chez TMDB : celle de fanart.tv, vérifiée de même.
         if (!fond && !chemin && reglages.image.source !== "officielle") {
+          const ailleurs = await chrono.mesure("fanart", affichesFanart(env, facts, fetchImpl).then((l) => choisirSansTexte(l, fetchImpl)));
+          facts = { ...facts, textlessPoster: ailleurs.chemin };
+          imageIncertaine = imageIncertaine || ailleurs.incertain;
+        }
+        // Là non plus : le fond sans texte recadré en portrait (lib/contenu.js), vérifié de même.
+        if (!fond && !facts.textlessPoster && reglages.image.source !== "officielle") {
           const secours = await chrono.mesure("sans-texte", choisirSansTexte(facts.textlessBackdrops, fetchImpl));
           facts = { ...facts, textlessBackdrop: secours.chemin };
           imageIncertaine = imageIncertaine || secours.incertain;
@@ -398,7 +406,7 @@ export function makeHandler({ fetchImpl = fetch, env = process.env } = {}) {
       // « TERMINÉE », « ANNULÉE » ne changent pas avec le jour : pas revérifiées chaque jour pour elles.
       const fixe = (x) => LIBELLES_FIN.includes(x);
       const suitLeCalendrier = (content.statut && !fixe(content.statut)) || (content.bandeau && reglages.bandeau.porte === "statut" && !fixe(content.bandeau.texte))
-        || (type === "series" && reglages.statut.on && reglages.statut.episode);
+        || (type === "series" && reglages.statut.on && reglages.statut.episode && !serieFinie(facts, aujourdhui));
       // Barre d'avancement d'une série : jusqu'au lendemain de son prochain épisode (date connue de TMDB).
       const avance = content.avance && facts.nextEpisode ? secondesAvantJourParis(lendemain(facts.nextEpisode)) : undefined;
       const jusqua = avance && finSaison ? Math.min(avance, finSaison) : avance || finSaison;

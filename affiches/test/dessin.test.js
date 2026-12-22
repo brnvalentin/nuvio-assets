@@ -703,3 +703,30 @@ test("repère Kalyo : la qualité choisie à gauche, rien à droite : 0 ; choisi
   const droite = await draw({ ...base, rank: null, quality: { extra: "DV" }, styles: { ...STYLES, coins: { qualite: "hd" } } }, f);
   assert.ok((await repere(droite)) > 0);
 });
+
+// Amour & turbulences, le 21 décembre 2026 : titre blanc sur sol blanc.
+test("affiche claire : le bas est assez sombre pour un titre blanc, une affiche sombre ne change pas", async () => {
+  const fondu = { couleur: "affiche", force: "l", flou: true, hauteur: "court", opacite: 0.5, taille: 0.25 };
+  const logo = () => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="600" height="200"><rect width="80" height="200" fill="#fff"/><rect x="520" width="80" height="200" fill="#fff"/></svg>`)).png().toBuffer();
+  const rendu = async (v) => sharp(await draw({ ...base, line: null, statut: null, rank: null, quality: null, styles: { ...STYLES, fondu } },
+    images({ "/base.jpg": { corps: uni(v, v, v), type: "image/jpeg" }, "/logo.png": { corps: logo, type: "image/png" } }))).raw().toBuffer({ resolveWithObject: true });
+  const clair = await rendu(250), sombre = await rendu(30);
+  const pixel = ({ data, info }, x, y) => data[(y * info.width + x) * info.channels];
+  assert.ok(pixel(clair, 200, 530) < 160, `sous le titre : ${pixel(clair, 200, 530)}`);
+  assert.ok(pixel(clair, 200, 250) > 240, "le milieu de l'image reste clair");
+  assert.ok(pixel(sombre, 200, 530) >= 24, "image déjà sombre : pas de voile");
+});
+
+test("logo noir : passé en clair sur une affiche à fondu, un logo à cadre blanc ne change pas", async () => {
+  const plein = async (svg) => {
+    const { data, info } = await sharp(await draw({ ...base, line: null, statut: null, rank: null, quality: null, styles: { ...STYLES } },
+      images({ "/base.jpg": { corps: uni(90, 90, 90), type: "image/jpeg" }, "/logo.png": { corps: () => sharp(Buffer.from(svg)).png().toBuffer(), type: "image/png" } }))).raw().toBuffer({ resolveWithObject: true });
+    const t = [];
+    for (let y = 440; y < 590; y++) t.push(data[(y * info.width + 200) * info.channels]);
+    return Math.max(...t);
+  };
+  const svg = (x) => `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="200">${x}</svg>`;
+  assert.ok(await plein(svg(`<rect width="600" height="200" fill="#0a0a0a"/>`)) > 220, "noir : blanc");
+  assert.ok(await plein(svg(`<rect width="600" height="200" fill="#c01020"/>`)) < 220, "rouge : gardé");
+  assert.ok(await plein(svg(`<rect width="600" height="200" fill="#fff"/><rect x="150" width="300" height="200" fill="#000"/>`)) < 140, "noir dans un cadre blanc : gardé");
+});
