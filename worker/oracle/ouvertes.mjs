@@ -21,6 +21,7 @@ export function cleDeFiche(chemin) {
 export function creerOuvertes({ fichier, horloge = Date.now, jours = OUVERTES_JOURS, delai = 60 * 1000 }) {
   let titres = {};
   let minuteur = null;
+  let ecriture = Promise.resolve();
   const jour = (ms = horloge()) => new Date(ms).toISOString().slice(0, 10);
   const oublier = () => {
     const limite = jour(horloge() - jours * JOUR_MS);
@@ -42,12 +43,16 @@ export function creerOuvertes({ fichier, horloge = Date.now, jours = OUVERTES_JO
       }, delai);
       if (minuteur.unref) minuteur.unref();
     },
-    async sauver() {
-      oublier();
-      await mkdir(dirname(fichier), { recursive: true });
-      const tmp = `${fichier}.${process.pid}.tmp`;
-      await writeFile(tmp, JSON.stringify({ titres }));
-      await rename(tmp, fichier);
+    /** Écritures à la queue leu leu : le minuteur de noter() et un appel direct peuvent se croiser. */
+    sauver() {
+      ecriture = ecriture.catch(() => {}).then(async () => {
+        oublier();
+        await mkdir(dirname(fichier), { recursive: true });
+        const tmp = `${fichier}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+        await writeFile(tmp, JSON.stringify({ titres }));
+        await rename(tmp, fichier);
+      });
+      return ecriture;
     },
     /** Les plus récentes d'abord. */
     liste() {
