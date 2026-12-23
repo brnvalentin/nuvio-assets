@@ -209,4 +209,22 @@ test("fiches_ouvertes_notees_et_listees", async (t) => {
   const relues = creerOuvertes({ fichier, horloge: () => maintenant });
   await relues.charger();
   assert.deepEqual(relues.liste().titres, { "series:tt2": "2026-12-21" });
+  // Laisser le minuteur tirer et vider la file avant le ménage du dossier.
+  await new Promise((r) => setTimeout(r, 10));
+  await ouvertes.sauver();
+});
+
+// Le minuteur de noter() peut tirer pendant un sauver() direct : les écritures simultanées ne se marchent pas dessus
+// (même fichier temporaire renommé deux fois : ENOENT, vu en CI le 2026-12-22).
+test("fiches_ouvertes_sauvegardes_simultanees", async (t) => {
+  const fichier = join(dossier(t), "ouvertes.json");
+  const ouvertes = creerOuvertes({ fichier, delai: 0 });
+  ouvertes.noter("movie:tt1");
+  await Promise.all(Array.from({ length: 20 }, () => ouvertes.sauver()));
+  // Laisser le minuteur tirer et vider la file avant le ménage du dossier.
+  await new Promise((r) => setTimeout(r, 10));
+  await ouvertes.sauver();
+  const relues = creerOuvertes({ fichier });
+  await relues.charger();
+  assert.deepEqual(Object.keys(relues.liste().titres), ["movie:tt1"]);
 });
