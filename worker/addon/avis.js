@@ -180,6 +180,14 @@ const SALLE_NOM = /\b(CAM|TeleSync|TeleCine)\b/i;
 const SALLE_FICHIER = /\b(19|20)\d{2}\b.*\b(HD-?CAM|CAM-?RIP|CAM|HD-?TS|TELESYNC|TS|HD-?TC|TELECINE|TC)\b/i;
 const filmeEnSalle = (s) => SALLE_NOM.test(s.name || "") || SALLE_FICHIER.test(`${s.title || ""} ${s.description || ""}`);
 /**
+ * Un fichier dont le nom ne donne qu'une langue étrangère, après l'année ou l'épisode : pas une VF, même avec un 🇫🇷 posé
+ * par StreamFusion, sauf des pistes lues (« ✓ »). « Godzilla.Minus.Zero.2026.JAPANESE.WEBDL-720p…-rothebehap », seul
+ * fichier, disait le film « Déjà dispo » (26 décembre 2026). La même règle que Kalyo (web/src/addons/streamInfo.ts).
+ */
+const NOM_ETRANGER = /(?:(?:19|20)\d{2}|S\d{1,2}(?:E\d{1,4})?)[^\n|]*?[ ._[(-](?:JAPANESE|JAP|KOREAN|CHINESE|MANDARIN|CANTONESE|HINDI|TAMIL|TELUGU|THAI|GERMAN|SPANISH|CASTELLANO|LATINO|ITALIAN|RUSSIAN|PORTUGUESE|TURKISH|POLISH|SWEDISH|DANISH|NORWEGIAN|DUTCH)(?=$|[ ._\])|-])/im;
+const NOM_FRANCAIS = /(?:^|[ ._[(+-])(?:MULTI\w*|TRUEFRENCH|FRENCH|VF[FQI2]?|VOF|FR|FRE|FRA)(?=$|[ ._\])+|-])/im;
+const autreLangue = (t) => NOM_ETRANGER.test(t) && !NOM_FRANCAIS.test(t) && !t.includes("✓");
+/**
  * La VF d'après Lumio (secret LUMIO_URL : un lien de profil Lumio réglé sur le français, sans VFQ, langues vérifiées :
  * il lit la langue dans le fichier, pas dans son nom). Des sources = de la VF ; un message « ⚙️ » qui dit qu'aucune ne
  * passe les filtres = pas de VF (By Any Means, en VFQ seulement, que Torrentio et le nom « FRENCH » donnaient en VF).
@@ -267,6 +275,24 @@ function avisDesFichiers(vraies, texte, torrent = false) {
   return { vf: true, sources: vraies.length, qualite: qualiteDesSources(vraies.map(texte)), ...(vffProuvee(vraies, texte, torrent) ? { vff: true } : {}) };
 }
 
+/**
+ * Un seul fichier en français, ni en 1080p ni en 4K, pour un film sorti depuis moins d'un an : il ne prouve pas la VF. Un
+ * vrai film sorti en VF a plusieurs fichiers, en 1080p au moins (Godzilla Minus Zero, le 26 décembre 2026 : « Déjà dispo »
+ * pour un seul « 720p »). L'avis devient mince : gardé et relu comme un « pas de VF », mais jamais rendu (avisDuJour), pour
+ * que Torrentio et les dates décident (Onslaught : un seul fichier ici, 30 en français chez Torrentio). Pas pour une VFF
+ * écrite dans le nom, un film français (sa VO), un vieux film ou une série (Lassie : un seul petit fichier est normal), ni
+ * un film que TMDB ne donne pas.
+ */
+const RECENT_JOURS = 365;
+async function siMince(env, cle, a) {
+  const imdb = (/^movie\/(tt\d+)$/.exec(cle) || [])[1];
+  if (!imdb || a.sources !== 1 || a.vff || a.qualite.f || a.qualite.u) return a;
+  const film = ((await tmdb(env, `/find/${imdb}`, { external_source: "imdb_id" })).movie_results || [])[0];
+  if (!film || film.original_language === "fr") return a;
+  if (film.release_date && film.release_date < addDays(parisToday(), -RECENT_JOURS)) return a;
+  return { vf: false, sources: 1, mince: true };
+}
+
 async function lireVfLumio(env, cles) {
   const base = String(env.LUMIO_URL || "").trim().replace(/\/manifest\.json$/, "");
   if (!/^https:\/\//.test(base)) return new Map();
@@ -283,8 +309,8 @@ async function lireVfLumio(env, cles) {
       // Mongoose, le 4 novembre 2026 : un seul fichier, MULTI, « 🌍 🇬🇧 »). « 💬 » : des sous-titres, pas le son (Scene, film
       // tamoul, le 8 décembre 2026). Ni drapeau ni « 💬 » : on le croit.
       const sansFrancais = (s) => /🌍|💬|[\u{1F1E6}-\u{1F1FF}]{2}/u.test(texte(s)) && !texte(s).includes("🇫🇷");
-      const vraies = fichiers.filter((s) => !sansFrancais(s));
-      if (vraies.length) return [cle, avisDesFichiers(vraies, texte)];
+      const vraies = fichiers.filter((s) => !sansFrancais(s) && !autreLangue(texte(s)));
+      if (vraies.length) return [cle, await siMince(env, cle, avisDesFichiers(vraies, texte))];
       if (fichiers.length) return [cle, { vf: false, sources: fichiers.length }];
       // « 68 sources, mais aucune ne passe vos filtres », « Aucune source trouvée » : il a cherché, rien en VF.
       const vide = messages.find((s) => /ne passe|aucun(e)? (r[ée]sultat|source)/i.test(texte(s)));
@@ -499,9 +525,13 @@ export async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
   if (choisisSf.length) (await lireVfStreamFusion(env, choisisSf)).forEach((v, k) => lus.set(k, v));
   const nSf = choisisSf.length;
   // « Vu sans VF depuis » : gardé d'un avis à l'autre tant que la VF n'est pas là.
-  const neufs = [...lus].map(([cle, a]) => {
+  const neufs = [...lus].map(([cle, lu]) => {
     const v = vieux.get(cle);
     const avant = v && v.avis;
+    // Une VF déjà bien vue ne disparaît pas parce qu'il ne reste qu'un petit fichier ce jour-là (siMince).
+    const q = (avant && avant.qualite) || {}, vffSure = !!(avant && avant.vff && avant.l === AVIS_FORMAT);
+    const a = lu.mince && avant && avant.vf && (vffSure || avant.sources > 1 || q.f || q.u)
+      ? { vf: true, sources: avant.sources, ...(avant.qualite ? { qualite: avant.qualite } : {}), ...(vffSure ? { vff: true } : {}) } : lu;
     // Le jour où la VFF prouvée est arrivée (vffDepuis, jour de Paris) : vu seulement si l'avis d'avant disait autre
     // chose (pas de VF, ou une VF sans preuve lue au format 2). Un premier avis, ou un ancien format : on ne sait pas
     // depuis quand (au premier passage, toutes les VFF déjà là auraient été « nouvelles »).
@@ -536,8 +566,11 @@ export async function avisDuJour(env, cles, origine = "affiches", opts = {}) {
     const { vff, vffDepuis, vffVu, ...sans } = sansFormat(d.avis);
     avis.set(cle, d.avis.l === AVIS_FORMAT ? sansFormat(d.avis) : sans);
   }
+  const plafond = reste.length > nSf && cles.some((c) => !avis.has(c));
+  // Un avis mince (siMince) ne dit rien : comme s'il n'y en avait pas.
+  for (const [cle, a] of [...avis]) if (a.mince) avis.delete(cle);
   // trace : ce qui a été lu, pour les tournées (à lire dans leur réponse)
-  return { avis, plafond: reste.length > nSf && cles.some((c) => !avis.has(c)), trace: { erreurPlafond, lumioUrl: !!env.LUMIO_URL, aLire: aLire.length, lumio: choisisLumio.length, sf: nSf, lus: Object.fromEntries(lus) } };
+  return { avis, plafond, trace: { erreurPlafond, lumioUrl: !!env.LUMIO_URL, aLire: aLire.length, lumio: choisisLumio.length, sf: nSf, lus: Object.fromEntries(lus) } };
 }
 
 /**
@@ -635,7 +668,7 @@ async function refusStreamFusion(env, cle) {
   if (!streams) return null;
   const vide = streams.find((s) => /aucun r[ée]sultat/i.test(texteFlux(s)));
   if (vide) return /[1-9]\d*\s+exclus\b/i.test(texteFlux(vide)) && /langu/i.test(texteFlux(vide)) ? "non" : null;
-  return streams.length ? "vf" : null;
+  return streams.some((s) => !autreLangue(texteFlux(s))) ? "vf" : null;
 }
 
 async function lireVfStreamFusion(env, cles) {
@@ -659,7 +692,9 @@ async function lireVfStreamFusion(env, cles) {
       // Des sources VF (celles qu'on peut lire, en cache chez le débrideur) : leur qualité aussi (« 4K DV » en VF).
       // Sans celles filmées dans une salle de cinéma (CAM, TS, TC) : pas une sortie (voir filmeEnSalle).
       const vraies = await duBonFilm(env, cle, streams.filter((s) => !filmeEnSalle(s)), texte);
-      return [cle, vraies.length ? avisDesFichiers(vraies, texte, true) : { vf: false, sources: 0 }];
+      // Un nom qui dit une autre langue (autreLangue) : une source, pas une VF.
+      const fr = vraies.filter((s) => !autreLangue(texte(s)));
+      return [cle, fr.length ? await siMince(env, cle, avisDesFichiers(fr, texte, true)) : { vf: false, sources: vraies.length }];
     } catch (e) { return null; }
   }));
   return new Map(lus.filter(Boolean));
